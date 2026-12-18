@@ -779,39 +779,86 @@ export default function JBApp() {
     }
   }, [handleSend, isListening, settings.provider.apiKey, settings.provider.baseUrl, settings.soundEnabled, settings.wakeWord, stopListening]);
 
-  // Continuous passive wake-word listener ("Hey JB") when enabled in Settings
+  // Continuous auto-restarting background wake-word listener ("Hey JB")
   useEffect(() => {
     if (!settings.wakeWordEnabled || isListening || isRunning || !settings.setupCompleted) return;
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) return;
-    const rec = new Ctor();
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.lang = 'en-US';
-    rec.onresult = (ev: any) => {
-      for (let i = ev.resultIndex; i < ev.results.length; i++) {
-        const heard = String(ev.results[i][0]?.transcript ?? '').toLowerCase();
-        if (heard.includes(settings.wakeWord.toLowerCase())) {
-          rec.stop();
-          void toggleListening();
-          return;
+
+    let cancelled = false;
+    let restartTimer = 0;
+    let rec: any = null;
+    let triggered = false;
+    const wakePhrase = (settings.wakeWord || 'hey jb').toLowerCase().trim();
+
+    const startWakeListener = () => {
+      if (cancelled || triggered) return;
+      rec = new Ctor();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = 'en-US';
+
+      rec.onresult = (ev: any) => {
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const raw = String(ev.results[i][0]?.transcript ?? '');
+          const lower = raw.toLowerCase();
+          const idx = lower.indexOf(wakePhrase);
+          if (idx === -1) continue;
+
+          const trailing = raw.slice(idx + wakePhrase.length).replace(/^[,.\s]+/, '').trim();
+          const isFinal = Boolean(ev.results[i]?.isFinal);
+
+          // Single-breath command ("Hey JB build a portfolio website")
+          if (isFinal && trailing.length >= 3) {
+            triggered = true;
+            try { rec.stop(); } catch { /* ignore */ }
+            window.jbElectron?.summonWindow?.();
+            setMiniMode(false);
+            soundFx.activate(settings.soundEnabled);
+            void handleSend(trailing);
+            return;
+          }
+
+          // Bare wake word ("Hey JB") — summon window and open active mic
+          if (!trailing && isFinal) {
+            triggered = true;
+            try { rec.stop(); } catch { /* ignore */ }
+            window.jbElectron?.summonWindow?.();
+            setMiniMode(false);
+            void toggleListening();
+            return;
+          }
         }
+      };
+
+      rec.onerror = () => {
+        // Transient network/no-speech errors happen often; onend restarts listening
+      };
+
+      rec.onend = () => {
+        if (cancelled || triggered) return;
+        restartTimer = window.setTimeout(startWakeListener, 650);
+      };
+
+      try {
+        rec.start();
+      } catch {
+        restartTimer = window.setTimeout(startWakeListener, 1500);
       }
     };
-    rec.onerror = () => {};
-    try {
-      rec.start();
-    } catch {
-      // ignore if browser blocks background mic
-    }
+
+    startWakeListener();
+
     return () => {
+      cancelled = true;
+      window.clearTimeout(restartTimer);
       try {
-        rec.abort();
+        rec?.abort();
       } catch {
         // ignore
       }
     };
-  }, [isListening, isRunning, settings.setupCompleted, settings.wakeWord, settings.wakeWordEnabled, toggleListening]);
+  }, [handleSend, isListening, isRunning, settings.setupCompleted, settings.soundEnabled, settings.wakeWord, settings.wakeWordEnabled, toggleListening]);
 
   const handleManualScreenshot = async () => {
     soundFx.toolTick(settings.soundEnabled);

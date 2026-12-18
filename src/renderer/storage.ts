@@ -46,10 +46,15 @@ export interface ElectronBridge {
   fetchWeather?: (city: string) => Promise<WeatherInfo>;
   webSearch?: (query: string) => Promise<{ query: string; results: Array<{ title: string; snippet: string; url: string }> }>;
   webFetch?: (url: string) => Promise<{ url: string; status: number; text: string }>;
+  fetchLayoutReference?: (
+    url: string,
+    rightsConfirmed: boolean
+  ) => Promise<{ url: string; title: string; cleanedHtml: string; removedCount: number }>;
   notify?: (title: string, body: string) => Promise<void>;
   setMiniMode: (enabled: boolean) => Promise<void>;
   setAlwaysOnTop: (enabled: boolean) => Promise<void>;
   setStartOnBoot: (enabled: boolean) => Promise<void>;
+  summonWindow?: () => void;
   minimizeWindow: () => void;
   toggleMaximizeWindow: () => void;
   closeWindow: () => void;
@@ -130,10 +135,10 @@ export const DEFAULT_SETTINGS: JBSettings = {
   safetyMode: 'smart_confirm',
   emergencyHotkey: 'Ctrl+Shift+Esc',
   summonHotkey: 'Ctrl+Shift+J',
-  startOnBoot: false,
+  startOnBoot: true,
   alwaysOnTop: false,
   soundEnabled: true,
-  wakeWordEnabled: false,
+  wakeWordEnabled: true,
   wakeWord: 'hey jb',
   voiceName: '',
   voiceRate: 1.0,

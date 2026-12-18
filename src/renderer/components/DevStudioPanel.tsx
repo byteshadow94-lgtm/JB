@@ -260,18 +260,31 @@ export function DevStudioPanel({
     }
     setMigrating(true);
     try {
-      const res = await fetch('/api/dev/fetch-layout', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: migrationUrl.trim(), rightsConfirmed: true }),
-      });
-      const data = (await res.json()) as {
+      let data: {
         title?: string;
         cleanedHtml?: string;
         removedCount?: number;
         error?: string;
       };
-      if (!res.ok || !data.cleanedHtml) {
+      if (window.jbElectron?.fetchLayoutReference) {
+        data = await window.jbElectron.fetchLayoutReference(migrationUrl.trim(), true);
+      } else {
+        const res = await fetch('/api/dev/fetch-layout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: migrationUrl.trim(), rightsConfirmed: true }),
+        });
+        data = (await res.json()) as {
+          title?: string;
+          cleanedHtml?: string;
+          removedCount?: number;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not import layout.');
+        }
+      }
+      if (!data.cleanedHtml) {
         setStatusNote(data.error || 'Could not import layout.');
         onAudit({
           category: 'migration',

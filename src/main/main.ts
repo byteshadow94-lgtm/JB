@@ -1,6 +1,7 @@
 import * as path from 'path';
 import { callLLM, testProviderConnection } from '../agent/llmClient';
 import type { AgentMessage, JBSettings, ProviderConfig, ToolDefinition } from '../agent/types';
+import { sanitizeHtmlForLayoutReference } from '../dev/projectTemplates';
 import { ConfigStore } from './configStore';
 import { MemoryStore } from './memoryStore';
 import { collectSystemStats, executeDesktopTool, getActiveWindowTitle } from './systemControl';
@@ -18,6 +19,7 @@ const {
   Notification,
   safeStorage,
   screen,
+  session,
   desktopCapturer,
   clipboard,
   shell,
@@ -45,11 +47,13 @@ function mapWeatherCode(code: number): string {
 
 function createMainWindow(): void {
   const { width, height } = screen.getPrimaryDisplay().workAreaSize;
+  const startHidden = process.argv.includes('--hidden');
   mainWindow = new BrowserWindow({
     width: Math.min(1380, width - 80),
     height: Math.min(860, height - 60),
     minWidth: 220,
     minHeight: 220,
+    show: !startHidden,
     frame: false,
     transparent: true,
     hasShadow: true,
@@ -60,6 +64,7 @@ function createMainWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: false,
     },
   });
 
@@ -118,12 +123,50 @@ function registerHotkeys(settings?: JBSettings | null): void {
   }
 }
 
+function syncLoginItem(enabled: boolean): void {
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      args: enabled ? ['--hidden'] : [],
+    });
+  } catch {
+    // ignore on unsupported environments
+  }
+}
+
+function isSafePublicUrl(rawUrl: string): { ok: boolean; parsed?: URL; error?: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: 'Invalid URL format.' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Only http:// and https:// URLs are permitted.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === '169.254.169.254' ||
+    host === 'metadata.google.internal' ||
+    host === '0.0.0.0' ||
+    host === '127.0.0.1' ||
+    host === 'localhost' ||
+    host === '::1' ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    return { ok: false, error: 'Refused to fetch local or private network address.' };
+  }
+  return { ok: true, parsed };
+}
+
 function registerIpcHandlers(): void {
   ipcMain.handle('jb:config:load', () => configStore.load());
   ipcMain.handle('jb:config:save', (_e: unknown, settings: JBSettings) => {
     const result = configStore.save(settings);
     mainWindow?.setAlwaysOnTop(Boolean(settings.alwaysOnTop), 'floating');
-    app.setLoginItemSettings({ openAtLogin: Boolean(settings.startOnBoot) });
+    syncLoginItem(Boolean(settings.startOnBoot));
     registerHotkeys(settings);
     return result;
   });
@@ -257,8 +300,34 @@ function registerIpcHandlers(): void {
     mainWindow?.setAlwaysOnTop(Boolean(enabled), 'floating');
   });
 
+  ipcMain.handle('jb:dev:fetch-layout', async (_e: unknown, rawUrl: string, rightsConfirmed: boolean) => {
+    if (!rightsConfirmed) {
+      throw new Error('Explicit rights confirmation is required before importing a layout.');
+    }
+    const check = isSafePublicUrl(rawUrl);
+    if (!check.ok || !check.parsed) {
+      throw new Error(check.error || 'Invalid URL.');
+    }
+    const res = await fetch(check.parsed.toString(), {
+      headers: { 'User-Agent': 'JB-Layout-Migration/1.0' },
+    });
+    if (!res.ok) {
+      throw new Error(`Remote server returned HTTP ${res.status}.`);
+    }
+    const html = await res.text();
+    const cleaned = sanitizeHtmlForLayoutReference(html, check.parsed.toString());
+    return { url: check.parsed.toString(), ...cleaned };
+  });
+
   ipcMain.handle('jb:system:autostart', (_e: unknown, enabled: boolean) => {
-    app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
+    syncLoginItem(Boolean(enabled));
+  });
+
+  ipcMain.on('jb:window:summon', () => {
+    if (!mainWindow) return;
+    if (isMiniMode) applyMiniMode(false);
+    mainWindow.show();
+    mainWindow.focus();
   });
 
   ipcMain.on('jb:window:minimize', () => mainWindow?.minimize());
@@ -270,15 +339,36 @@ function registerIpcHandlers(): void {
   ipcMain.on('jb:window:hide', () => mainWindow?.hide());
 }
 
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send('jb:hotkey:summon');
+  });
+}
+
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
   const userDataDir = app.getPath('userData');
   configStore = new ConfigStore(userDataDir, safeStorage);
   memoryStore = new MemoryStore(userDataDir);
+
+  // Allow microphone capture automatically for background "Hey JB" wake word listening
+  session?.defaultSession?.setPermissionRequestHandler?.((_wc: unknown, permission: string, callback: (ok: boolean) => void) => {
+    if (permission === 'media' || permission === 'notifications') callback(true);
+    else callback(false);
+  });
 
   registerIpcHandlers();
   createMainWindow();
 
   const saved = configStore.load();
+  syncLoginItem(saved ? Boolean(saved.startOnBoot) : true);
   registerHotkeys(saved);
 
   tray = createTrayController({

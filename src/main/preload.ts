@@ -18,10 +18,13 @@ contextBridge.exposeInMainWorld('jbElectron', {
   fetchWeather: (city: string) => ipcRenderer.invoke('jb:weather:fetch', city),
   webSearch: (query: string) => ipcRenderer.invoke('jb:web:search', query),
   webFetch: (url: string) => ipcRenderer.invoke('jb:web:fetch', url),
+  fetchLayoutReference: (url: string, rightsConfirmed: boolean) =>
+    ipcRenderer.invoke('jb:dev:fetch-layout', url, rightsConfirmed),
   notify: (title: string, body: string) => ipcRenderer.invoke('jb:notify', title, body),
   setMiniMode: (enabled: boolean) => ipcRenderer.invoke('jb:window:mini', enabled),
   setAlwaysOnTop: (enabled: boolean) => ipcRenderer.invoke('jb:window:pin', enabled),
   setStartOnBoot: (enabled: boolean) => ipcRenderer.invoke('jb:system:autostart', enabled),
+  summonWindow: () => ipcRenderer.send('jb:window:summon'),
   minimizeWindow: () => ipcRenderer.send('jb:window:minimize'),
   toggleMaximizeWindow: () => ipcRenderer.send('jb:window:maximize'),
   closeWindow: () => ipcRenderer.send('jb:window:hide'),
