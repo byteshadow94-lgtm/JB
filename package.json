@@ -1,7 +1,10 @@
 {
-  "name": "react-example",
+  "name": "jb-assistant",
   "private": true,
   "version": "0.0.0",
+  "description": "JB — Jarvis-style desktop AI assistant and full-stack development studio.",
+  "author": "JB",
+  "main": "dist-electron/main/main.js",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
