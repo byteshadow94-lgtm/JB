@@ -45,6 +45,31 @@ export interface ElectronBridge {
     tools: ToolDefinition[];
     maxTokens?: number;
   }) => Promise<LLMChatResponse>;
+  transcribeAudio?: (payload: {
+    baseUrl?: string;
+    apiKey?: string;
+    audioBase64: string;
+    mimeType?: string;
+  }) => Promise<{ text?: string; error?: string }>;
+  speakNative?: (text: string, rate?: number) => Promise<boolean>;
+  stopNativeSpeech?: () => void;
+  startNativeDictation?: () => Promise<boolean>;
+  stopNativeDictation?: () => void;
+  setNativeWakeWord?: (enabled: boolean, wakeWord: string) => Promise<boolean>;
+  updateAuraState?: (state: string, caption?: string) => void;
+  setFabVisible?: (visible: boolean) => void;
+  sendFabState?: (state: {
+    orbState: string;
+    isListening: boolean;
+    isRunning: boolean;
+    activeSpeechText: string;
+    lastReplyText: string;
+    liveUserTranscript: string;
+    audioLevel: number;
+  }) => void;
+  resizeFabWindow?: (expanded: boolean) => void;
+  moveFabWindow?: (dx: number, dy: number) => void;
+  sendFabAction?: (action: string, payload?: unknown) => void;
   fetchWeather?: (city: string) => Promise<WeatherInfo>;
   webSearch?: (query: string) => Promise<{ query: string; results: Array<{ title: string; snippet: string; url: string }> }>;
   webFetch?: (url: string) => Promise<{ url: string; status: number; text: string }>;
@@ -70,6 +95,10 @@ export interface ElectronBridge {
   onSummon: (cb: () => void) => void;
   onMiniToggle?: (cb: (enabled: boolean) => void) => void;
   onMaximizedChange?: (cb: (maximized: boolean) => void) => void;
+  onNativeSpeechEvent?: (cb: (ev: { type: string; text?: string; error?: string }) => void) => void;
+  onNativeWake?: (cb: () => void) => void;
+  onFabState?: (cb: (state: any) => void) => void;
+  onFabAction?: (cb: (action: string, payload?: unknown) => void) => void;
 }
 
 declare global {

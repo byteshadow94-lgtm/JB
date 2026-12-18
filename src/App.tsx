@@ -5,6 +5,7 @@
 
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import JBApp from './renderer/JBApp';
+import FloatingOrbDesktopApp from './renderer/components/FloatingOrbDesktopApp';
 
 class JBErrorBoundary extends Component<
   { children: ReactNode },
@@ -44,6 +45,17 @@ class JBErrorBoundary extends Component<
 }
 
 export default function App() {
+  const isFloatingOrbWindow =
+    typeof window !== 'undefined' && window.location.hash === '#floating';
+
+  if (isFloatingOrbWindow) {
+    return (
+      <JBErrorBoundary>
+        <FloatingOrbDesktopApp />
+      </JBErrorBoundary>
+    );
+  }
+
   return (
     <JBErrorBoundary>
       <JBApp />

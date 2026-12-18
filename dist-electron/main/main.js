@@ -38,7 +38,10 @@ const path = __importStar(require("path"));
 const llmClient_1 = require("../agent/llmClient");
 const projectTemplates_1 = require("../dev/projectTemplates");
 const configStore_1 = require("./configStore");
+const floatingOrbWindow_1 = require("./floatingOrbWindow");
 const memoryStore_1 = require("./memoryStore");
+const screenAura_1 = require("./screenAura");
+const speechEngine_1 = require("./speechEngine");
 const systemControl_1 = require("./systemControl");
 const tray_1 = require("./tray");
 // Dynamically loaded so web builds compile without requiring the Electron binary
@@ -46,6 +49,8 @@ const electron = eval('require')('electron');
 const { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, Notification, safeStorage, screen, session, desktopCapturer, clipboard, shell, Tray, } = electron;
 let mainWindow = null;
 let tray = null;
+let aura = null;
+let fab = null;
 let configStore;
 let memoryStore;
 let isMiniMode = false;
@@ -437,6 +442,100 @@ function registerIpcHandlers() {
     ipcMain.handle('jb:llm:chat', async (_e, payload) => {
         return (0, llmClient_1.callLLM)(payload);
     });
+    // Direct Whisper audio transcription in standalone Electron (no Express server needed!)
+    ipcMain.handle('jb:llm:transcribe', async (_e, payload) => {
+        const apiKey = (payload?.apiKey || '').trim();
+        const baseUrl = (payload?.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+        if (!apiKey) {
+            return { error: 'No API key configured for Whisper transcription.' };
+        }
+        if (!payload?.audioBase64) {
+            return { error: 'Empty audio recording.' };
+        }
+        try {
+            const mime = payload.mimeType || 'audio/webm';
+            const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+            const buf = Buffer.from(payload.audioBase64, 'base64');
+            const form = new FormData();
+            form.append('file', new Blob([buf], { type: mime }), `voice.${ext}`);
+            form.append('model', 'whisper-1');
+            const res = await fetch(`${baseUrl}/audio/transcriptions`, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${apiKey}` },
+                body: form,
+            });
+            if (!res.ok) {
+                const detail = await res.text().catch(() => '');
+                return { error: `Transcription HTTP ${res.status}: ${detail.slice(0, 140)}` };
+            }
+            const data = (await res.json());
+            return { text: (data.text || '').trim() };
+        }
+        catch (err) {
+            return { error: err instanceof Error ? err.message : 'Whisper transcription failed.' };
+        }
+    });
+    // Native Windows Speech Synthesis (TTS) fallback so JB always replies aloud in voice
+    ipcMain.handle('jb:speech:speak', (_e, text, rate = 1.0) => {
+        return new Promise((resolve) => {
+            const started = (0, speechEngine_1.speakWithWindowsTTS)(String(text || ''), Number(rate) || 1.0, () => {
+                resolve(true);
+            });
+            if (!started)
+                resolve(false);
+        });
+    });
+    ipcMain.on('jb:speech:stop', () => (0, speechEngine_1.stopWindowsTTS)());
+    // Native Windows offline Speech Recognition (Dictation + Wake Word)
+    ipcMain.handle('jb:speech:dictate-start', () => {
+        return (0, speechEngine_1.startWindowsDictation)({
+            onPartial: (text) => mainWindow?.webContents?.send('jb:speech:event', { type: 'partial', text }),
+            onFinal: (text) => mainWindow?.webContents?.send('jb:speech:event', { type: 'final', text }),
+            onError: (error) => mainWindow?.webContents?.send('jb:speech:event', { type: 'error', error }),
+        });
+    });
+    ipcMain.on('jb:speech:dictate-stop', () => (0, speechEngine_1.stopWindowsDictation)());
+    ipcMain.handle('jb:speech:wake-set', (_e, enabled, wakeWord) => {
+        if (!enabled) {
+            (0, speechEngine_1.stopWindowsWakeWord)();
+            return false;
+        }
+        return (0, speechEngine_1.startWindowsWakeWord)({
+            wakeWord: String(wakeWord || 'hey jb'),
+            onWake: () => mainWindow?.webContents?.send('jb:speech:wake'),
+            onStatus: (status) => mainWindow?.webContents?.send('jb:speech:event', { type: 'wake_status', text: status }),
+        });
+    });
+    // Full-PC-screen glowing Jarvis aura overlay
+    ipcMain.on('jb:aura:state', (_e, state, caption) => {
+        aura?.update(state, caption || '');
+    });
+    // Standalone desktop Floating Orb window (floats over all Windows apps & monitors)
+    ipcMain.on('jb:fab:state', (_e, state) => {
+        fab?.sendState(state);
+    });
+    ipcMain.on('jb:fab:visible', (_e, visible) => {
+        fab?.setVisible(Boolean(visible));
+    });
+    ipcMain.on('jb:fab:resize', (_e, expanded) => {
+        fab?.setExpanded(Boolean(expanded));
+    });
+    ipcMain.on('jb:fab:move', (_e, dx, dy) => {
+        fab?.moveBy(Number(dx) || 0, Number(dy) || 0);
+    });
+    ipcMain.on('jb:fab:action', (_e, action, payload) => {
+        if (action === 'open-hud') {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                if (isMiniMode)
+                    applyMiniMode(false);
+                if (mainWindow.isMinimized())
+                    mainWindow.restore();
+                mainWindow.show();
+                mainWindow.focus();
+            }
+        }
+        mainWindow?.webContents?.send('jb:fab:action', action, payload);
+    });
     ipcMain.handle('jb:weather:fetch', async (_e, city) => {
         const geoRes = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`);
         const geo = (await geoRes.json());
@@ -609,7 +708,12 @@ app.whenReady().then(() => {
     windowStatePath = path.join(userDataDir, 'jb-window.json');
     configStore = new configStore_1.ConfigStore(userDataDir, safeStorage);
     memoryStore = new memoryStore_1.MemoryStore(userDataDir);
-    // Allow microphone capture automatically for background "Hey JB" wake word listening
+    // Allow microphone capture automatically for background "Hey JB" wake word & direct voice
+    session?.defaultSession?.setPermissionCheckHandler?.((_wc, permission) => {
+        if (permission === 'media' || permission === 'notifications')
+            return true;
+        return false;
+    });
     session?.defaultSession?.setPermissionRequestHandler?.((_wc, permission, callback) => {
         if (permission === 'media' || permission === 'notifications')
             callback(true);
@@ -618,7 +722,18 @@ app.whenReady().then(() => {
     });
     registerIpcHandlers();
     createMainWindow();
+    aura = (0, screenAura_1.createScreenAuraController)(electron);
+    fab = (0, floatingOrbWindow_1.createFloatingOrbController)(electron, userDataDir, path.join(__dirname, 'preload.js'), process.env.JB_DEV_URL);
     const saved = configStore.load();
+    if (saved?.floatingButtonEnabled !== false) {
+        fab.show();
+    }
+    if (saved?.wakeWordEnabled !== false && process.platform === 'win32') {
+        (0, speechEngine_1.startWindowsWakeWord)({
+            wakeWord: saved?.wakeWord || 'hey jb',
+            onWake: () => mainWindow?.webContents?.send('jb:speech:wake'),
+        });
+    }
     syncLoginItem(saved ? Boolean(saved.startOnBoot) : true);
     registerHotkeys(saved);
     try {
@@ -658,6 +773,9 @@ app.whenReady().then(() => {
 });
 app.on('will-quit', () => {
     globalShortcut.unregisterAll();
+    (0, speechEngine_1.cleanupSpeechEngine)();
+    aura?.destroy();
+    fab?.destroy();
 });
 app.on('window-all-closed', () => {
     if (process.platform !== 'darwin')

@@ -35,29 +35,104 @@ export function speakText(
   text: string,
   options: { voiceName?: string; rate?: number; onStart?: () => void; onEnd?: () => void }
 ): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-  window.speechSynthesis.cancel();
   const clean = text.replace(/[`*_#>\[\]]/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!clean) return;
-  const utter = new SpeechSynthesisUtterance(clean);
-  utter.rate = Math.max(0.6, Math.min(1.6, options.rate ?? 1.0));
-  const voices = window.speechSynthesis.getVoices();
-  if (options.voiceName) {
-    const match = voices.find((v) => v.name === options.voiceName);
-    if (match) utter.voice = match;
-  } else {
-    const preferred = voices.find((v) => /en-GB|Daniel|George|Samantha|Microsoft David/i.test(v.name));
-    if (preferred) utter.voice = preferred;
+  if (!clean) {
+    options.onEnd?.();
+    return;
   }
-  utter.onstart = () => options.onStart?.();
-  utter.onend = () => options.onEnd?.();
-  utter.onerror = () => options.onEnd?.();
-  window.speechSynthesis.speak(utter);
+
+  const rate = Math.max(0.6, Math.min(1.6, options.rate ?? 1.0));
+  const useNativeFallback = () => {
+    const speakNative = (typeof window !== 'undefined' && (window as any).jbElectron?.speakNative) as
+      | ((t: string, r?: number) => Promise<boolean>)
+      | undefined;
+    if (!speakNative) {
+      options.onEnd?.();
+      return;
+    }
+    options.onStart?.();
+    void speakNative(clean, rate).finally(() => options.onEnd?.());
+  };
+
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    useNativeFallback();
+    return;
+  }
+
+  try {
+    window.speechSynthesis.cancel();
+    (window as any).jbElectron?.stopNativeSpeech?.();
+
+    const voices = window.speechSynthesis.getVoices();
+    // In fresh Electron windows with zero Chromium voices, jump straight to Windows SAPI voice
+    if (voices.length === 0 && (window as any).jbElectron?.speakNative) {
+      useNativeFallback();
+      return;
+    }
+
+    const utter = new SpeechSynthesisUtterance(clean);
+    utter.rate = rate;
+    if (options.voiceName) {
+      const match = voices.find((v) => v.name === options.voiceName);
+      if (match) utter.voice = match;
+    } else {
+      const preferred = voices.find((v) => /en-GB|Daniel|George|Samantha|Microsoft David|Microsoft Zira/i.test(v.name));
+      if (preferred) utter.voice = preferred;
+    }
+
+    let started = false;
+    let settled = false;
+    const guard = window.setTimeout(() => {
+      if (!started && !settled) {
+        settled = true;
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+        useNativeFallback();
+      }
+    }, 900);
+
+    utter.onstart = () => {
+      started = true;
+      window.clearTimeout(guard);
+      options.onStart?.();
+    };
+    utter.onend = () => {
+      window.clearTimeout(guard);
+      if (!settled) {
+        settled = true;
+        options.onEnd?.();
+      }
+    };
+    utter.onerror = () => {
+      window.clearTimeout(guard);
+      if (!settled) {
+        settled = true;
+        useNativeFallback();
+      }
+    };
+    window.speechSynthesis.speak(utter);
+  } catch {
+    useNativeFallback();
+  }
 }
 
 export function cancelSpeech(): void {
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      (window as any).jbElectron?.stopNativeSpeech?.();
+    } catch {
+      // ignore
+    }
   }
 }
 

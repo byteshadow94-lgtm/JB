@@ -54,6 +54,7 @@ import {
   ToolsPanel,
 } from './components/HudPanels';
 import { MacroPanel } from './components/MacroPanel';
+import { JarvisScreenAura } from './components/JarvisScreenAura';
 import { SafetyModal } from './components/SafetyModal';
 import { SecOpsPanel } from './components/SecOpsPanel';
 import { SetupScreen } from './components/SetupScreen';
@@ -157,6 +158,14 @@ export default function JBApp() {
   const firedRemindersRef = useRef<Set<string>>(new Set());
   const highLoadWarnedAtRef = useRef<number>(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const pendingVoiceTranscriptRef = useRef<string>('');
+  const nativeDictatingRef = useRef<boolean>(false);
+  const isListeningRef = useRef<boolean>(false);
+  const handleSendRef = useRef<((text?: string) => Promise<void>) | null>(null);
+  const toggleListeningRef = useRef<(() => Promise<void>) | null>(null);
+  const stopSpeakingRef = useRef<(() => void) | null>(null);
+  const emergencyStopRef = useRef<(() => void) | null>(null);
+  const handleScreenshotRef = useRef<(() => Promise<void>) | null>(null);
 
   const registry = useMemo(() => {
     const reg = new ToolRegistry();
@@ -509,20 +518,37 @@ export default function JBApp() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [emergencyStop, settings.soundEnabled]);
 
-  const stopListening = useCallback(() => {
+  const stopListening = useCallback((sendPending = false) => {
+    const pending = pendingVoiceTranscriptRef.current.trim();
+    pendingVoiceTranscriptRef.current = '';
+
     try {
       recognitionRef.current?.stop();
     } catch {
       // ignore
     }
     recognitionRef.current = null;
+
+    if (nativeDictatingRef.current) {
+      nativeDictatingRef.current = false;
+      window.jbElectron?.stopNativeDictation?.();
+    }
+
     cancelAnimationFrame(meterRafRef.current);
     meterRef.current?.stop();
     meterRef.current = null;
     setAudioLevel(0);
     setIsListening(false);
     setOrbState((prev) => (prev === 'listening' ? 'idle' : prev));
-  }, []);
+
+    if (sendPending && pending) {
+      const cleaned = pending.replace(new RegExp(`^${settings.wakeWord}[,\\s]*`, 'i'), '').trim();
+      if (cleaned) {
+        setInputText('');
+        void handleSendRef.current?.(cleaned);
+      }
+    }
+  }, [settings.wakeWord]);
 
   const handleSend = useCallback(
     async (textOverride?: string, attachedImage?: { base64: string; mimeType: string; label?: string }) => {
@@ -736,58 +762,160 @@ export default function JBApp() {
     [inElectron, inputText, isRunning, macros, memories, messages, protocols, registry, settings, stats?.activeWindow]
   );
 
+  const startNativeOfflineDictation = useCallback(async () => {
+    const startFn = window.jbElectron?.startNativeDictation;
+    if (!startFn) return false;
+    pendingVoiceTranscriptRef.current = '';
+    nativeDictatingRef.current = true;
+    const meter = new MicrophoneMeter();
+    meterRef.current = meter;
+    await meter.start();
+    const pump = () => {
+      setAudioLevel(meter.getLevel());
+      meterRafRef.current = requestAnimationFrame(pump);
+    };
+    meterRafRef.current = requestAnimationFrame(pump);
+
+    setIsListening(true);
+    setOrbState('listening');
+    setStatusCaption('Listening (Windows Voice) — tap again to stop & send');
+    soundFx.activate(settings.soundEnabled);
+    const ok = await startFn();
+    if (!ok) {
+      stopListening(false);
+      setAlertBanner('Windows speech recognition could not start. Check your default microphone.');
+      return false;
+    }
+    return true;
+  }, [settings.soundEnabled, stopListening]);
+
+  const startWhisperRecording = useCallback(async () => {
+    const recorder = new WhisperRecorder();
+    const started = await recorder.start();
+    if (!started) {
+      return false;
+    }
+    whisperRef.current = recorder;
+    const meter = new MicrophoneMeter();
+    meterRef.current = meter;
+    await meter.start();
+    const pump = () => {
+      setAudioLevel(meter.getLevel());
+      meterRafRef.current = requestAnimationFrame(pump);
+    };
+    meterRafRef.current = requestAnimationFrame(pump);
+
+    soundFx.activate(settings.soundEnabled);
+    setIsListening(true);
+    setOrbState('listening');
+    setStatusCaption('Listening… tap again to stop & send');
+    return true;
+  }, [settings.soundEnabled]);
+
   const toggleListening = useCallback(async () => {
+    // SECOND TAP: stop listening & immediately transcribe/send!
     if (isListening) {
       if (whisperRef.current) {
-        setStatusCaption('Transcribing via Whisper...');
+        setStatusCaption('Processing your voice…');
+        setOrbState('thinking');
         const recorded = await whisperRef.current.stopAndEncode();
         whisperRef.current = null;
-        stopListening();
+        stopListening(false);
         if (recorded) {
           try {
-            const res = await fetch('/api/llm/transcribe', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                baseUrl: settings.provider.baseUrl,
-                apiKey: settings.provider.apiKey,
-                audioBase64: recorded.base64,
-                mimeType: recorded.mimeType,
-              }),
-            });
-            const data = (await res.json()) as { text?: string; error?: string };
-            if (data.text) void handleSend(data.text);
-            else setAlertBanner(data.error || 'No speech detected.');
+            const data = window.jbElectron?.transcribeAudio
+              ? await window.jbElectron.transcribeAudio({
+                  baseUrl: settings.provider.baseUrl,
+                  apiKey: settings.provider.apiKey,
+                  audioBase64: recorded.base64,
+                  mimeType: recorded.mimeType,
+                })
+              : ((await (
+                  await fetch('/api/llm/transcribe', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      baseUrl: settings.provider.baseUrl,
+                      apiKey: settings.provider.apiKey,
+                      audioBase64: recorded.base64,
+                      mimeType: recorded.mimeType,
+                    }),
+                  })
+                ).json()) as { text?: string; error?: string });
+
+            if (data.text?.trim()) {
+              setStatusCaption(`Heard: "${data.text.trim()}"`);
+              void handleSend(data.text.trim());
+            } else {
+              setOrbState('idle');
+              setStatusCaption('Ready.');
+              setAlertBanner(data.error || 'No speech detected. Try speaking a bit closer to the mic.');
+            }
           } catch (err) {
-            setAlertBanner(err instanceof Error ? err.message : 'Whisper transcription failed.');
+            setOrbState('idle');
+            setAlertBanner(err instanceof Error ? err.message : 'Voice transcription failed.');
           }
+        } else {
+          setOrbState('idle');
+          setStatusCaption('Ready.');
         }
         return;
       }
-      stopListening();
+
+      if (nativeDictatingRef.current) {
+        setStatusCaption('Processing your voice…');
+        setOrbState('thinking');
+        nativeDictatingRef.current = false;
+        window.jbElectron?.stopNativeDictation?.();
+        cancelAnimationFrame(meterRafRef.current);
+        meterRef.current?.stop();
+        meterRef.current = null;
+        setAudioLevel(0);
+        setIsListening(false);
+        return;
+      }
+
+      stopListening(true);
       return;
     }
 
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) {
-      // Fallback to MediaRecorder + Whisper transcription endpoint
-      const recorder = new WhisperRecorder();
-      const started = await recorder.start();
-      if (!started) {
-        setAlertBanner('Microphone access is unavailable in this browser.');
+    // FIRST TAP: interrupt JB's speech if currently replying, then start listening immediately (no wake word!)
+    cancelSpeech();
+    setActiveSpeechText('');
+    pendingVoiceTranscriptRef.current = '';
+
+    // Standalone Electron on Windows:
+    // - Use Whisper (high accuracy) if an OpenAI-compatible key is configured
+    // - Otherwise use built-in offline Windows Speech Recognition (zero keys needed!)
+    if (inElectron) {
+      const hasWhisperKey = Boolean(
+        settings.provider.apiKey?.trim() &&
+          (settings.provider.preset === 'openai' || settings.provider.preset === 'custom')
+      );
+      if (hasWhisperKey && (await startWhisperRecording())) {
         return;
       }
-      whisperRef.current = recorder;
-      soundFx.activate(settings.soundEnabled);
-      setIsListening(true);
-      setOrbState('listening');
-      setStatusCaption('Recording audio for Whisper (click again to stop)...');
+      if (window.jbElectron?.startNativeDictation && (await startNativeOfflineDictation())) {
+        return;
+      }
+      if (await startWhisperRecording()) {
+        return;
+      }
+      setAlertBanner('No microphone or speech engine available. Check Windows microphone permissions.');
+      return;
+    }
+
+    // Web browser: try Web Speech API first, auto-fall back to WhisperRecorder
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      const ok = await startWhisperRecording();
+      if (!ok) setAlertBanner('Microphone access is unavailable in this browser.');
       return;
     }
 
     soundFx.activate(settings.soundEnabled);
     const recognition = new Ctor();
-    recognition.continuous = false;
+    recognition.continuous = true;
     recognition.interimResults = true;
     recognition.lang = 'en-US';
     recognitionRef.current = recognition;
@@ -803,37 +931,55 @@ export default function JBApp() {
 
     recognition.onresult = (event: any) => {
       let transcript = '';
-      let isFinal = false;
-      for (let i = event.resultIndex; i < event.results.length; i++) {
+      for (let i = 0; i < event.results.length; i++) {
         transcript += event.results[i][0].transcript;
-        if (event.results[i].isFinal) isFinal = true;
       }
+      pendingVoiceTranscriptRef.current = transcript;
       setInputText(transcript);
-      setStatusCaption(transcript || 'Listening...');
-      if (isFinal && transcript.trim()) {
-        stopListening();
-        const cleaned = transcript.replace(new RegExp(`^${settings.wakeWord}[,\\s]*`, 'i'), '').trim();
-        if (cleaned) void handleSend(cleaned);
-      }
+      setStatusCaption(transcript || 'Listening… tap again to stop & send');
     };
-    recognition.onerror = () => {
-      stopListening();
+    recognition.onerror = (ev: any) => {
+      const code = String(ev?.error || '');
+      if (code === 'network' || code === 'service-not-allowed') {
+        stopListening(false);
+        void startWhisperRecording().then((ok) => {
+          if (!ok) setAlertBanner('Voice recognition failed. Allow microphone access or add an OpenAI API key.');
+        });
+      } else if (code === 'not-allowed') {
+        stopListening(false);
+        setAlertBanner('Microphone permission denied. Please allow mic access.');
+      }
     };
     recognition.onend = () => {
-      stopListening();
+      if (recognitionRef.current === recognition) {
+        stopListening(true);
+      }
     };
     setIsListening(true);
     setOrbState('listening');
-    setStatusCaption('Listening for your command...');
+    setStatusCaption('Listening… tap again to stop & send');
     try {
       recognition.start();
     } catch {
-      stopListening();
+      stopListening(false);
+      void startWhisperRecording();
     }
-  }, [handleSend, isListening, settings.provider.apiKey, settings.provider.baseUrl, settings.soundEnabled, settings.wakeWord, stopListening]);
+  }, [
+    handleSend,
+    inElectron,
+    isListening,
+    settings.provider.apiKey,
+    settings.provider.baseUrl,
+    settings.provider.preset,
+    settings.soundEnabled,
+    startNativeOfflineDictation,
+    startWhisperRecording,
+    stopListening,
+  ]);
 
-  // Continuous auto-restarting background wake-word listener ("Hey JB")
+  // Continuous background wake-word listener ("Hey JB") — web fallback (Electron uses native Windows SAPI wake engine!)
   useEffect(() => {
+    if (inElectron) return;
     if (!settings.wakeWordEnabled || isListening || isRunning || !settings.setupCompleted) return;
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) return;
@@ -861,23 +1007,17 @@ export default function JBApp() {
           const trailing = raw.slice(idx + wakePhrase.length).replace(/^[,.\s]+/, '').trim();
           const isFinal = Boolean(ev.results[i]?.isFinal);
 
-          // Single-breath command ("Hey JB build a portfolio website")
           if (isFinal && trailing.length >= 3) {
             triggered = true;
             try { rec.stop(); } catch { /* ignore */ }
-            window.jbElectron?.summonWindow?.();
-            setMiniMode(false);
             soundFx.activate(settings.soundEnabled);
             void handleSend(trailing);
             return;
           }
 
-          // Bare wake word ("Hey JB") — summon window and open active mic
           if (!trailing && isFinal) {
             triggered = true;
             try { rec.stop(); } catch { /* ignore */ }
-            window.jbElectron?.summonWindow?.();
-            setMiniMode(false);
             void toggleListening();
             return;
           }
@@ -885,12 +1025,12 @@ export default function JBApp() {
       };
 
       rec.onerror = () => {
-        // Transient network/no-speech errors happen often; onend restarts listening
+        // Transient errors — onend restarts listener
       };
 
       rec.onend = () => {
         if (cancelled || triggered) return;
-        restartTimer = window.setTimeout(startWakeListener, 650);
+        restartTimer = window.setTimeout(startWakeListener, 750);
       };
 
       try {
@@ -911,7 +1051,7 @@ export default function JBApp() {
         // ignore
       }
     };
-  }, [handleSend, isListening, isRunning, settings.setupCompleted, settings.soundEnabled, settings.wakeWord, settings.wakeWordEnabled, toggleListening]);
+  }, [handleSend, inElectron, isListening, isRunning, settings.setupCompleted, settings.soundEnabled, settings.wakeWord, settings.wakeWordEnabled, toggleListening]);
 
   const handleManualScreenshot = async () => {
     soundFx.toolTick(settings.soundEnabled);
@@ -976,9 +1116,99 @@ export default function JBApp() {
       if (patch.uiScale !== undefined && window.jbElectron?.setWindowZoom) {
         void window.jbElectron.setWindowZoom(patch.uiScale);
       }
+      if (patch.floatingButtonEnabled !== undefined) {
+        window.jbElectron?.setFabVisible?.(patch.floatingButtonEnabled !== false);
+      }
+      if (patch.wakeWordEnabled !== undefined || patch.wakeWord !== undefined) {
+        void window.jbElectron?.setNativeWakeWord?.(
+          next.wakeWordEnabled !== false,
+          next.wakeWord || 'hey jb'
+        );
+      }
       return next;
     });
   };
+
+  // Keep fresh refs for Electron IPC event listeners (desktop Floating Orb + native Windows speech/wake)
+  useEffect(() => {
+    isListeningRef.current = isListening;
+    handleSendRef.current = handleSend;
+    toggleListeningRef.current = toggleListening;
+    stopSpeakingRef.current = stopSpeaking;
+    emergencyStopRef.current = emergencyStop;
+    handleScreenshotRef.current = handleManualScreenshot;
+  });
+
+  // Register Electron native speech events, wake word, and desktop Floating Orb actions ONCE
+  useEffect(() => {
+    if (!inElectron) return;
+    window.jbElectron?.onNativeSpeechEvent?.((ev) => {
+      if (ev.type === 'partial' && ev.text) {
+        pendingVoiceTranscriptRef.current = ev.text;
+        setInputText(ev.text);
+        setStatusCaption(ev.text);
+      } else if (ev.type === 'final') {
+        const text = (ev.text || pendingVoiceTranscriptRef.current || '').trim();
+        pendingVoiceTranscriptRef.current = '';
+        nativeDictatingRef.current = false;
+        setIsListening(false);
+        if (text) {
+          setInputText('');
+          setStatusCaption(`Heard: "${text}"`);
+          void handleSendRef.current?.(text);
+        } else {
+          setOrbState('idle');
+          setStatusCaption('Ready.');
+        }
+      } else if (ev.type === 'error') {
+        nativeDictatingRef.current = false;
+        setIsListening(false);
+        setOrbState('idle');
+        setAlertBanner(ev.error || 'Windows voice recognition error.');
+      }
+    });
+
+    window.jbElectron?.onNativeWake?.(() => {
+      if (isListeningRef.current) return;
+      soundFx.activate(true);
+      setStatusCaption('Wake word detected — listening…');
+      void toggleListeningRef.current?.();
+    });
+
+    window.jbElectron?.onFabAction?.((action, payload) => {
+      if (action === 'toggle-listen') {
+        void toggleListeningRef.current?.();
+      } else if (action === 'stop-speaking') {
+        stopSpeakingRef.current?.();
+      } else if (action === 'emergency-stop') {
+        emergencyStopRef.current?.();
+      } else if (action === 'capture-screen') {
+        void handleScreenshotRef.current?.();
+      } else if (action === 'send-prompt' && typeof payload === 'string' && payload.trim()) {
+        void handleSendRef.current?.(payload.trim());
+      }
+    });
+  }, [inElectron]);
+
+  // Sync live state to BOTH full-PC-screen glowing aura AND always-on-top desktop Floating Orb window
+  useEffect(() => {
+    if (!inElectron) return;
+    const auraCaption = isListening
+      ? inputText || 'Listening — tap button again to stop & send'
+      : activeSpeechText || statusCaption;
+    window.jbElectron?.updateAuraState?.(orbState, auraCaption);
+    const latestAssistant =
+      lastReplyText || [...messages].reverse().find((m) => m.role === 'assistant')?.content || '';
+    window.jbElectron?.sendFabState?.({
+      orbState,
+      isListening,
+      isRunning,
+      activeSpeechText,
+      lastReplyText: latestAssistant,
+      liveUserTranscript: inputText,
+      audioLevel,
+    });
+  }, [activeSpeechText, audioLevel, inElectron, inputText, isListening, isRunning, lastReplyText, messages, orbState, statusCaption]);
 
   const applyWindowPreset = (preset: 'compact' | 'standard' | 'large' | 'maximized') => {
     setMiniMode(false);
@@ -1975,7 +2205,16 @@ export default function JBApp() {
           />
         )}
       </main>
-      {settings.floatingButtonEnabled !== false && (
+      <JarvisScreenAura
+        orbState={orbState}
+        caption={
+          isListening
+            ? inputText || 'Speak now — tap button again to stop & send'
+            : activeSpeechText || statusCaption
+        }
+        audioLevel={audioLevel}
+      />
+      {!inElectron && settings.floatingButtonEnabled !== false && (
         <FloatingAssistantButton
           orbState={orbState}
           isListening={isListening}

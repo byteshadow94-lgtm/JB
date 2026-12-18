@@ -24,6 +24,20 @@ contextBridge.exposeInMainWorld('jbElectron', {
     ipcRenderer.invoke('jb:tool:execute', toolName, args),
   llmTest: (config: unknown) => ipcRenderer.invoke('jb:llm:test', config),
   llmChat: (payload: unknown) => ipcRenderer.invoke('jb:llm:chat', payload),
+  transcribeAudio: (payload: { baseUrl?: string; apiKey?: string; audioBase64: string; mimeType?: string }) =>
+    ipcRenderer.invoke('jb:llm:transcribe', payload),
+  speakNative: (text: string, rate?: number) => ipcRenderer.invoke('jb:speech:speak', text, rate),
+  stopNativeSpeech: () => ipcRenderer.send('jb:speech:stop'),
+  startNativeDictation: () => ipcRenderer.invoke('jb:speech:dictate-start'),
+  stopNativeDictation: () => ipcRenderer.send('jb:speech:dictate-stop'),
+  setNativeWakeWord: (enabled: boolean, wakeWord: string) =>
+    ipcRenderer.invoke('jb:speech:wake-set', enabled, wakeWord),
+  updateAuraState: (state: string, caption?: string) => ipcRenderer.send('jb:aura:state', state, caption),
+  setFabVisible: (visible: boolean) => ipcRenderer.send('jb:fab:visible', visible),
+  sendFabState: (state: unknown) => ipcRenderer.send('jb:fab:state', state),
+  resizeFabWindow: (expanded: boolean) => ipcRenderer.send('jb:fab:resize', expanded),
+  moveFabWindow: (dx: number, dy: number) => ipcRenderer.send('jb:fab:move', dx, dy),
+  sendFabAction: (action: string, payload?: unknown) => ipcRenderer.send('jb:fab:action', action, payload),
   fetchWeather: (city: string) => ipcRenderer.invoke('jb:weather:fetch', city),
   webSearch: (query: string) => ipcRenderer.invoke('jb:web:search', query),
   webFetch: (url: string) => ipcRenderer.invoke('jb:web:fetch', url),
@@ -55,5 +69,21 @@ contextBridge.exposeInMainWorld('jbElectron', {
   },
   onMaximizedChange: (cb: (maximized: boolean) => void) => {
     ipcRenderer.on('jb:window:maximized', (_e: unknown, maximized: unknown) => cb(Boolean(maximized)));
+  },
+  onNativeSpeechEvent: (cb: (ev: { type: string; text?: string; error?: string }) => void) => {
+    ipcRenderer.on('jb:speech:event', (_e: unknown, ev: unknown) => {
+      if (ev && typeof ev === 'object') cb(ev as { type: string; text?: string; error?: string });
+    });
+  },
+  onNativeWake: (cb: () => void) => {
+    ipcRenderer.on('jb:speech:wake', () => cb());
+  },
+  onFabState: (cb: (state: unknown) => void) => {
+    ipcRenderer.on('jb:fab:state', (_e: unknown, state: unknown) => cb(state));
+  },
+  onFabAction: (cb: (action: string, payload?: unknown) => void) => {
+    ipcRenderer.on('jb:fab:action', (_e: unknown, action: unknown, payload: unknown) =>
+      cb(String(action || ''), payload)
+    );
   },
 });

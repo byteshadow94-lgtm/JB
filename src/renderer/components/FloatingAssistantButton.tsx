@@ -158,18 +158,13 @@ export function FloatingAssistantButton({
       return;
     }
 
-    // Smart primary click behavior:
-    // - While JB is replying/speaking -> toggle live reply text bubble
-    // - While listening -> stop listening
-    // - Otherwise -> start listening directly without wake word
-    if (isSpeaking) {
-      setMenuOpen(false);
-      setTranscriptOpen((open) => !open);
-    } else if (isListening) {
-      onToggleListening();
-    } else {
-      onToggleListening();
+    // Direct tap behavior requested by user:
+    // - Tap when listening -> stop listening & send immediately
+    // - Tap when not listening -> start listening immediately (no wake word!)
+    if (isSpeaking && !isListening) {
+      onStopSpeaking();
     }
+    onToggleListening();
   };
 
   const handleCopy = async () => {
@@ -192,10 +187,10 @@ export function FloatingAssistantButton({
     onSendPrompt(trimmed);
   };
 
-  const buttonTitle = isSpeaking
-    ? 'Click to show/hide what JB is saying'
-    : isListening
-    ? 'Tap to stop listening'
+  const buttonTitle = isListening
+    ? 'Tap to stop listening & send'
+    : isSpeaking
+    ? 'Tap to interrupt and speak · Click text icon to read reply'
     : 'Tap to talk directly to JB (no wake word)';
 
   return (
@@ -203,6 +198,19 @@ export function FloatingAssistantButton({
       className="jb-no-drag fixed z-50 select-none"
       style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
     >
+      {/* Compact live caption chip while JB is replying */}
+      {isSpeaking && !transcriptOpen && !menuOpen && (
+        <button
+          type="button"
+          onClick={() => setTranscriptOpen(true)}
+          title="Click to read full text of what JB is saying"
+          className={`absolute max-w-[230px] px-3 py-1.5 rounded-lg border border-sky-400/50 bg-[#061224]/95 text-[11px] text-sky-100 shadow-xl truncate cursor-pointer hover:border-sky-300 ${
+            openLeft ? 'right-16' : 'left-16'
+          } bottom-3`}
+        >
+          {activeSpeechText || 'JB is replying…'}
+        </button>
+      )}
       {/* Live reply / listening transcript bubble */}
       {transcriptOpen && (
         <div
@@ -470,6 +478,20 @@ export function FloatingAssistantButton({
           className="w-6 h-6 rounded-full bg-[#0b1324] border border-cyan-400/45 text-cyan-200 hover:bg-cyan-500/20 flex items-center justify-center absolute -top-1 -left-1 cursor-pointer shadow-md"
         >
           <MoreHorizontal className="w-3.5 h-3.5" />
+        </button>
+
+        {/* Dedicated live reply text badge */}
+        <button
+          type="button"
+          onClick={() => {
+            setMenuOpen(false);
+            setTranscriptOpen((open) => !open);
+          }}
+          title="Show/hide text of what JB is saying"
+          aria-label="Show reply text"
+          className="w-6 h-6 rounded-full bg-[#0b1324] border border-sky-400/45 text-sky-200 hover:bg-sky-500/20 flex items-center justify-center absolute -top-1 -right-1 cursor-pointer shadow-md"
+        >
+          <MessageSquareText className="w-3.5 h-3.5" />
         </button>
       </div>
     </div>
