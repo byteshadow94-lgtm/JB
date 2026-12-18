@@ -1,0 +1,1565 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  Camera,
+  CloudSun,
+  ExternalLink,
+  Maximize2,
+  Mic,
+  MicOff,
+  Minimize2,
+  Minus,
+  OctagonX,
+  Send,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { runAgentLoop } from '../agent/agentLoop';
+import { loadPluginsIntoRegistry } from '../agent/pluginLoader';
+import { ToolRegistry } from '../agent/toolRegistry';
+import type {
+  ActionLogEntry,
+  AgentMessage,
+  AgentTaskStep,
+  JBSettings,
+  MemoryEntry,
+  OrbState,
+  PendingConfirmation,
+  PluginDefinition,
+  ProtocolRoutine,
+  ProviderConfig,
+  QuickNote,
+  ReminderItem,
+  SystemStats,
+  WeatherInfo,
+} from '../agent/types';
+import { ALL_CORE_TOOLS } from '../tools';
+import { ArcReactorOrb } from './components/ArcReactorOrb';
+import { BootSequence } from './components/BootSequence';
+import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+import {
+  MemoryPanel,
+  PluginsPanel,
+  ProtocolsPanel,
+  QuickNotesPanel,
+  RemindersPanel,
+  SettingsPanel,
+  ToolsPanel,
+} from './components/HudPanels';
+import { SafetyModal } from './components/SafetyModal';
+import { SetupScreen } from './components/SetupScreen';
+import { soundFx } from './soundFx';
+import {
+  DEFAULT_SETTINGS,
+  isElectronRuntime,
+  loadSettings,
+  loadStoredData,
+  persistConversations,
+  persistMemories,
+  persistNotes,
+  persistPlugins,
+  persistProtocols,
+  persistReminders,
+  saveSettings,
+} from './storage';
+import {
+  MicrophoneMeter,
+  WhisperRecorder,
+  cancelSpeech,
+  getSpeechRecognitionCtor,
+  listSystemVoices,
+  speakText,
+} from './voice';
+
+type NavTab = 'console' | 'protocols' | 'tools' | 'memory' | 'reminders' | 'plugins' | 'settings';
+
+const ORB_STATE_LABELS: Record<OrbState, string> = {
+  booting: 'Initializing',
+  idle: 'Ready',
+  listening: 'Listening',
+  thinking: 'Thinking',
+  acting: 'Executing tool',
+  speaking: 'Speaking',
+  confirming: 'Awaiting approval',
+  stopped: 'Stopped',
+  error: 'Attention needed',
+};
+
+export default function JBApp() {
+  const inElectron = isElectronRuntime();
+  const [hydrated, setHydrated] = useState(false);
+  const [settings, setSettings] = useState<JBSettings>(DEFAULT_SETTINGS);
+  const [showBoot, setShowBoot] = useState(false);
+  const [activeTab, setActiveTab] = useState<NavTab>('console');
+  const [miniMode, setMiniMode] = useState(false);
+
+  const [messages, setMessages] = useState<AgentMessage[]>([]);
+  const [actionLog, setActionLog] = useState<ActionLogEntry[]>([]);
+  const [steps, setSteps] = useState<AgentTaskStep[]>([]);
+  const [memories, setMemories] = useState<MemoryEntry[]>([]);
+  const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [plugins, setPlugins] = useState<PluginDefinition[]>([]);
+  const [protocols, setProtocols] = useState<ProtocolRoutine[]>([]);
+  const [notes, setNotes] = useState<QuickNote[]>([]);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [latestScreenshot, setLatestScreenshot] = useState<{ base64: string; mimeType: string } | null>(null);
+
+  const [orbState, setOrbState] = useState<OrbState>('idle');
+  const [statusCaption, setStatusCaption] = useState('JB is standing by.');
+  const [inputText, setInputText] = useState('');
+  const [isRunning, setIsRunning] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
+  const [alertBanner, setAlertBanner] = useState<string | null>(null);
+
+  const [now, setNow] = useState(() => Date.now());
+  const [stats, setStats] = useState<SystemStats | null>(null);
+  const [weather, setWeather] = useState<WeatherInfo | null>(null);
+  const [weatherError, setWeatherError] = useState<string | null>(null);
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const approvalResolverRef = useRef<((approved: boolean) => void) | null>(null);
+  const recognitionRef = useRef<any>(null);
+  const whisperRef = useRef<WhisperRecorder | null>(null);
+  const meterRef = useRef<MicrophoneMeter | null>(null);
+  const meterRafRef = useRef<number>(0);
+  const firedRemindersRef = useRef<Set<string>>(new Set());
+  const highLoadWarnedAtRef = useRef<number>(0);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const registry = useMemo(() => {
+    const reg = new ToolRegistry();
+    reg.registerMany(ALL_CORE_TOOLS);
+    loadPluginsIntoRegistry(reg, plugins);
+    return reg;
+  }, [plugins]);
+
+  // Wire global hooks for memory, reminders, and Electron native tools
+  useEffect(() => {
+    globalThis.__jbDesktopAdapter = inElectron && window.jbElectron
+      ? {
+          invoke: (toolName, args) => window.jbElectron!.executeTool(toolName, args),
+        }
+      : undefined;
+
+    globalThis.__jbMemoryHook = {
+      remember: (key, value, category) => {
+        setMemories((prev) => {
+          const existing = prev.find((m) => m.key.toLowerCase() === key.toLowerCase());
+          const next = existing
+            ? prev.map((m) => (m.id === existing.id ? { ...m, value, category, updatedAt: Date.now() } : m))
+            : [
+                {
+                  id: `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  key,
+                  value,
+                  category,
+                  updatedAt: Date.now(),
+                },
+                ...prev,
+              ];
+          persistMemories(next);
+          if (window.jbElectron) {
+            void window.jbElectron.saveMemory({ key, value, category });
+          }
+          return next;
+        });
+      },
+      list: () => memories.map((m) => ({ key: m.key, value: m.value, category: m.category })),
+    };
+
+    globalThis.__jbReminderHook = {
+      add: (title, kind, dueAt) => {
+        setReminders((prev) => {
+          const next: ReminderItem[] = [
+            {
+              id: `rem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              title,
+              kind,
+              dueAt,
+              createdAt: Date.now(),
+              completed: false,
+            },
+            ...prev,
+          ];
+          persistReminders(next);
+          return next;
+        });
+      },
+      list: () => reminders,
+    };
+
+    globalThis.__jbNotesHook = {
+      add: (title, content) => {
+        setNotes((prev) => {
+          const next: QuickNote[] = [
+            {
+              id: `note_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              title,
+              content,
+              createdAt: Date.now(),
+            },
+            ...prev,
+          ];
+          persistNotes(next);
+          return next;
+        });
+      },
+      list: () => notes,
+    };
+  }, [inElectron, memories, notes, reminders]);
+
+  // Hydrate settings & persisted records on mount
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [loadedSettings, stored] = await Promise.all([loadSettings(), loadStoredData()]);
+      if (cancelled) return;
+      if (loadedSettings) {
+        setSettings(loadedSettings);
+        if (loadedSettings.setupCompleted) {
+          setShowBoot(true);
+        }
+      }
+      setMemories(stored.memories);
+      setReminders(stored.reminders);
+      setMessages(stored.conversations);
+      setPlugins(stored.plugins);
+      setProtocols(stored.protocols);
+      setNotes(stored.notes);
+      setHydrated(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Load TTS system voices
+  useEffect(() => {
+    const sync = () => setVoices(listSystemVoices());
+    sync();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.onvoiceschanged = sync;
+    }
+  }, []);
+
+  // Clock + proactive reminder checker
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const tick = Date.now();
+      setNow(tick);
+      setReminders((prev) => {
+        for (const item of prev) {
+          if (!item.completed && item.dueAt <= tick && !firedRemindersRef.current.has(item.id)) {
+            firedRemindersRef.current.add(item.id);
+            soundFx.reminder(settings.soundEnabled);
+            setAlertBanner(`${item.kind.toUpperCase()}: ${item.title}`);
+            void window.jbElectron?.notify?.(`JB ${item.kind}`, item.title);
+            if (settings.autoSpeak) {
+              speakText(`${item.kind} due: ${item.title}`, {
+                voiceName: settings.voiceName,
+                rate: settings.voiceRate,
+              });
+            }
+          }
+        }
+        return prev;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [settings.autoSpeak, settings.soundEnabled, settings.voiceName, settings.voiceRate]);
+
+  // Live system stats polling + proactive resource alerts
+  useEffect(() => {
+    let active = true;
+    const fetchStats = async () => {
+      try {
+        const next = window.jbElectron
+          ? await window.jbElectron.getSystemStats()
+          : ((await (await fetch('/api/system/stats')).json()) as SystemStats);
+        if (!active) return;
+        setStats(next);
+        const nowTs = Date.now();
+        if ((next.cpuPercent >= 95 || next.ramPercent >= 92) && nowTs - highLoadWarnedAtRef.current > 180_000) {
+          highLoadWarnedAtRef.current = nowTs;
+          const msg = `High system load detected: CPU ${next.cpuPercent}%, RAM ${next.ramPercent}%.`;
+          setAlertBanner(msg);
+          void window.jbElectron?.notify?.('JB System Alert', msg);
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+    void fetchStats();
+    const id = setInterval(() => void fetchStats(), 3500);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, []);
+
+  // Live weather lookup via Electron IPC or Express Open-Meteo proxy
+  useEffect(() => {
+    const city = settings.weatherCity?.trim();
+    if (!city) return;
+    let active = true;
+    const fetchWeather = async () => {
+      try {
+        const data = window.jbElectron?.fetchWeather
+          ? await window.jbElectron.fetchWeather(city)
+          : await (async () => {
+              const res = await fetch(`/api/weather?city=${encodeURIComponent(city)}`);
+              if (!res.ok) throw new Error('Unavailable');
+              return (await res.json()) as WeatherInfo;
+            })();
+        if (active) {
+          setWeather(data);
+          setWeatherError(null);
+        }
+      } catch {
+        if (active) setWeatherError('Weather feed offline');
+      }
+    };
+    void fetchWeather();
+    const id = setInterval(() => void fetchWeather(), 10 * 60 * 1000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [settings.weatherCity]);
+
+  // Scroll chat to newest message
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length, isRunning]);
+
+  const emergencyStop = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    if (approvalResolverRef.current) {
+      approvalResolverRef.current(false);
+      approvalResolverRef.current = null;
+    }
+    setPendingConfirm(null);
+    cancelSpeech();
+    setIsRunning(false);
+    setOrbState('stopped');
+    setStatusCaption('Agent halted by emergency stop.');
+    soundFx.stop(settings.soundEnabled);
+  }, [settings.soundEnabled]);
+
+  // Global hotkeys: Ctrl+Shift+Esc emergency stop, Ctrl+K command palette, plus Electron IPC listeners
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'Escape') {
+        e.preventDefault();
+        emergencyStop();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.jbElectron?.onEmergencyStop(() => emergencyStop());
+    window.jbElectron?.onSummon(() => {
+      setMiniMode(false);
+      setActiveTab('console');
+      soundFx.activate(settings.soundEnabled);
+    });
+    window.jbElectron?.onMiniToggle?.((enabled: boolean) => {
+      setMiniMode(enabled);
+    });
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [emergencyStop, settings.soundEnabled]);
+
+  const stopListening = useCallback(() => {
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    recognitionRef.current = null;
+    cancelAnimationFrame(meterRafRef.current);
+    meterRef.current?.stop();
+    meterRef.current = null;
+    setAudioLevel(0);
+    setIsListening(false);
+    setOrbState((prev) => (prev === 'listening' ? 'idle' : prev));
+  }, []);
+
+  const handleSend = useCallback(
+    async (textOverride?: string, attachedImage?: { base64: string; mimeType: string; label?: string }) => {
+      const prompt = (textOverride ?? inputText).trim();
+      if (!prompt && !attachedImage) return;
+      if (isRunning) return;
+
+      if (!settings.provider.baseUrl.trim() || !settings.provider.model.trim()) {
+        setActiveTab('settings');
+        setAlertBanner('Configure your AI provider in Settings before chatting.');
+        return;
+      }
+
+      // Check if user triggered a saved Jarvis Protocol phrase
+      const normalizedPrompt = prompt.toLowerCase();
+      const matchedProtocol = protocols.find(
+        (p) => normalizedPrompt === p.triggerPhrase.toLowerCase() || normalizedPrompt === `run ${p.name.toLowerCase()}`
+      );
+      const effectivePrompt = matchedProtocol ? matchedProtocol.prompt : prompt;
+
+      soundFx.send(settings.soundEnabled);
+      setInputText('');
+      setActiveTab('console');
+      setSteps([]);
+      setIsRunning(true);
+      setOrbState('thinking');
+      setStatusCaption(matchedProtocol ? `Running protocol: ${matchedProtocol.name}` : 'Planning next step');
+
+      const userMsg: AgentMessage = {
+        id: `u_${Date.now()}`,
+        role: 'user',
+        content: matchedProtocol ? `[Protocol: ${matchedProtocol.name}] ${prompt}` : effectivePrompt || 'Inspect this screen capture.',
+        timestamp: Date.now(),
+        images: attachedImage ? [attachedImage] : undefined,
+      };
+      setMessages((prev) => {
+        const next = [...prev, userMsg];
+        persistConversations(next);
+        return next;
+      });
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      // In Electron standalone mode use Node IPC directly; in web preview proxy through /api/llm/chat
+      const callLLMViaProxy = async (params: {
+        config: ProviderConfig;
+        messages: AgentMessage[];
+        systemPrompt: string;
+        tools: any[];
+        signal?: AbortSignal;
+        maxTokens?: number;
+      }) => {
+        const serializedTools = params.tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          category: t.category,
+          riskLevel: t.riskLevel,
+          parameters: t.parameters,
+        }));
+        if (window.jbElectron?.llmChat) {
+          return window.jbElectron.llmChat({
+            config: params.config,
+            systemPrompt: params.systemPrompt,
+            messages: params.messages,
+            tools: serializedTools as any,
+            maxTokens: params.maxTokens,
+          });
+        }
+        const res = await fetch('/api/llm/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: params.signal,
+          body: JSON.stringify({
+            config: params.config,
+            systemPrompt: params.systemPrompt,
+            messages: params.messages,
+            tools: serializedTools,
+            maxTokens: params.maxTokens,
+          }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+          throw new Error(err.error || `HTTP ${res.status}`);
+        }
+        return res.json();
+      };
+
+      try {
+        await runAgentLoop({
+          settings,
+          history: messages,
+          userText: effectivePrompt || 'Inspect this screen capture.',
+          activeWindow: stats?.activeWindow || 'JB HUD',
+          memories,
+          registry,
+          signal: controller.signal,
+          platform: inElectron ? 'electron' : 'web',
+          callLLMOverride: inElectron && settings.provider.preset === 'ollama' ? undefined : callLLMViaProxy,
+          initialImages: attachedImage ? [attachedImage] : undefined,
+          requestApproval: (req) =>
+            new Promise<boolean>((resolve) => {
+              soundFx.confirm(settings.soundEnabled);
+              setOrbState('confirming');
+              setStatusCaption(`Approval required: ${req.toolCall.name}`);
+              setPendingConfirm(req);
+              approvalResolverRef.current = (approved) => {
+                setPendingConfirm(null);
+                resolve(approved);
+              };
+            }),
+          onEvent: (event) => {
+            if (event.type === 'step') {
+              setSteps((prev) => {
+                const idx = prev.findIndex((s) => s.id === event.step.id);
+                if (idx >= 0) {
+                  const copy = [...prev];
+                  copy[idx] = event.step;
+                  return copy;
+                }
+                return [...prev, event.step];
+              });
+            } else if (event.type === 'thinking') {
+              setOrbState('thinking');
+              setStatusCaption(event.message);
+            } else if (event.type === 'log') {
+              if (event.entry.status === 'running') {
+                setOrbState('acting');
+                soundFx.toolTick(settings.soundEnabled);
+              }
+              setActionLog((prev) => {
+                const idx = prev.findIndex((l) => l.id === event.entry.id);
+                if (idx >= 0) {
+                  const copy = [...prev];
+                  copy[idx] = event.entry;
+                  return copy;
+                }
+                return [event.entry, ...prev].slice(0, 60);
+              });
+            } else if (event.type === 'screenshot') {
+              setLatestScreenshot({ base64: event.base64, mimeType: event.mimeType });
+            } else if (event.type === 'assistant_message') {
+              const asst: AgentMessage = {
+                id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                role: 'assistant',
+                content: event.content,
+                timestamp: Date.now(),
+              };
+              setMessages((prev) => {
+                const next = [...prev, asst];
+                persistConversations(next);
+                return next;
+              });
+              if (settings.autoSpeak) {
+                speakText(event.content, {
+                  voiceName: settings.voiceName,
+                  rate: settings.voiceRate,
+                  onStart: () => setOrbState('speaking'),
+                  onEnd: () => setOrbState('idle'),
+                });
+              }
+            } else if (event.type === 'done') {
+              setStatusCaption('Ready.');
+              setOrbState((prev) => (prev === 'speaking' ? prev : 'idle'));
+            } else if (event.type === 'aborted') {
+              setOrbState('stopped');
+              setStatusCaption(event.reason);
+            } else if (event.type === 'error') {
+              setOrbState('error');
+              setStatusCaption(event.message);
+              const errMsg: AgentMessage = {
+                id: `err_${Date.now()}`,
+                role: 'assistant',
+                content: `Unable to complete that request: ${event.message}`,
+                timestamp: Date.now(),
+              };
+              setMessages((prev) => [...prev, errMsg]);
+            }
+          },
+        });
+      } finally {
+        setIsRunning(false);
+        abortRef.current = null;
+      }
+    },
+    [inElectron, inputText, isRunning, memories, messages, protocols, registry, settings, stats?.activeWindow]
+  );
+
+  const toggleListening = useCallback(async () => {
+    if (isListening) {
+      if (whisperRef.current) {
+        setStatusCaption('Transcribing via Whisper...');
+        const recorded = await whisperRef.current.stopAndEncode();
+        whisperRef.current = null;
+        stopListening();
+        if (recorded) {
+          try {
+            const res = await fetch('/api/llm/transcribe', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                baseUrl: settings.provider.baseUrl,
+                apiKey: settings.provider.apiKey,
+                audioBase64: recorded.base64,
+                mimeType: recorded.mimeType,
+              }),
+            });
+            const data = (await res.json()) as { text?: string; error?: string };
+            if (data.text) void handleSend(data.text);
+            else setAlertBanner(data.error || 'No speech detected.');
+          } catch (err) {
+            setAlertBanner(err instanceof Error ? err.message : 'Whisper transcription failed.');
+          }
+        }
+        return;
+      }
+      stopListening();
+      return;
+    }
+
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      // Fallback to MediaRecorder + Whisper transcription endpoint
+      const recorder = new WhisperRecorder();
+      const started = await recorder.start();
+      if (!started) {
+        setAlertBanner('Microphone access is unavailable in this browser.');
+        return;
+      }
+      whisperRef.current = recorder;
+      soundFx.activate(settings.soundEnabled);
+      setIsListening(true);
+      setOrbState('listening');
+      setStatusCaption('Recording audio for Whisper (click again to stop)...');
+      return;
+    }
+
+    soundFx.activate(settings.soundEnabled);
+    const recognition = new Ctor();
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognition.lang = 'en-US';
+    recognitionRef.current = recognition;
+
+    const meter = new MicrophoneMeter();
+    meterRef.current = meter;
+    await meter.start();
+    const pump = () => {
+      setAudioLevel(meter.getLevel());
+      meterRafRef.current = requestAnimationFrame(pump);
+    };
+    meterRafRef.current = requestAnimationFrame(pump);
+
+    recognition.onresult = (event: any) => {
+      let transcript = '';
+      let isFinal = false;
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript;
+        if (event.results[i].isFinal) isFinal = true;
+      }
+      setInputText(transcript);
+      setStatusCaption(transcript || 'Listening...');
+      if (isFinal && transcript.trim()) {
+        stopListening();
+        const cleaned = transcript.replace(new RegExp(`^${settings.wakeWord}[,\\s]*`, 'i'), '').trim();
+        if (cleaned) void handleSend(cleaned);
+      }
+    };
+    recognition.onerror = () => {
+      stopListening();
+    };
+    recognition.onend = () => {
+      stopListening();
+    };
+    setIsListening(true);
+    setOrbState('listening');
+    setStatusCaption('Listening for your command...');
+    try {
+      recognition.start();
+    } catch {
+      stopListening();
+    }
+  }, [handleSend, isListening, settings.provider.apiKey, settings.provider.baseUrl, settings.soundEnabled, settings.wakeWord, stopListening]);
+
+  // Continuous passive wake-word listener ("Hey JB") when enabled in Settings
+  useEffect(() => {
+    if (!settings.wakeWordEnabled || isListening || isRunning || !settings.setupCompleted) return;
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) return;
+    const rec = new Ctor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+    rec.onresult = (ev: any) => {
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const heard = String(ev.results[i][0]?.transcript ?? '').toLowerCase();
+        if (heard.includes(settings.wakeWord.toLowerCase())) {
+          rec.stop();
+          void toggleListening();
+          return;
+        }
+      }
+    };
+    rec.onerror = () => {};
+    try {
+      rec.start();
+    } catch {
+      // ignore if browser blocks background mic
+    }
+    return () => {
+      try {
+        rec.abort();
+      } catch {
+        // ignore
+      }
+    };
+  }, [isListening, isRunning, settings.setupCompleted, settings.wakeWord, settings.wakeWordEnabled, toggleListening]);
+
+  const handleManualScreenshot = async () => {
+    soundFx.toolTick(settings.soundEnabled);
+    setStatusCaption('Capturing screen...');
+    const res = await registry.execute('screenshot', { monitorIndex: 0 }, {
+      signal: new AbortController().signal,
+      platform: inElectron ? 'electron' : 'web',
+    });
+    if (res.ok && res.imageBase64 && res.imageMimeType) {
+      setLatestScreenshot({ base64: res.imageBase64, mimeType: res.imageMimeType });
+      setStatusCaption(res.summary);
+      setActionLog((prev) => [
+        {
+          id: `shot_${Date.now()}`,
+          timestamp: Date.now(),
+          toolName: 'screenshot',
+          args: { monitorIndex: 0 },
+          risk: 'safe',
+          status: 'success',
+          summary: res.summary,
+        },
+        ...prev,
+      ]);
+      if (settings.provider.baseUrl && settings.provider.model && settings.setupCompleted) {
+        void handleSend('Analyze this captured screen and tell me what stands out.', {
+          base64: res.imageBase64,
+          mimeType: res.imageMimeType,
+          label: 'screenshot',
+        });
+      }
+    } else {
+      setAlertBanner(res.summary);
+      setStatusCaption('Ready.');
+    }
+  };
+
+  const handleSaveSetup = async (provider: ProviderConfig, userName: string, weatherCity: string) => {
+    const next: JBSettings = {
+      ...settings,
+      provider,
+      userName,
+      weatherCity,
+      setupCompleted: true,
+    };
+    setSettings(next);
+    await saveSettings(next);
+    if (!settings.setupCompleted) {
+      setShowBoot(true);
+      soundFx.boot(next.soundEnabled);
+    } else {
+      setAlertBanner('Provider settings saved.');
+    }
+  };
+
+  const updateSettings = (patch: Partial<JBSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      void saveSettings(next);
+      if (patch.alwaysOnTop !== undefined) void window.jbElectron?.setAlwaysOnTop(patch.alwaysOnTop);
+      if (patch.startOnBoot !== undefined) void window.jbElectron?.setStartOnBoot(patch.startOnBoot);
+      return next;
+    });
+  };
+
+  const toggleMiniMode = () => {
+    const next = !miniMode;
+    setMiniMode(next);
+    void window.jbElectron?.setMiniMode(next);
+  };
+
+  if (!hydrated) {
+    return (
+      <div className="min-h-screen jb-grid-bg flex items-center justify-center">
+        <ArcReactorOrb state="booting" size={160} />
+      </div>
+    );
+  }
+
+  // Mandatory First-Run Setup Screen before entering HUD
+  if (!settings.setupCompleted) {
+    return (
+      <SetupScreen
+        mode="first-run"
+        initialProvider={settings.provider}
+        initialUserName={settings.userName}
+        initialWeatherCity={settings.weatherCity}
+        onSave={handleSaveSetup}
+        onSkipToHud={() => {
+          const next = { ...settings, setupCompleted: true };
+          setSettings(next);
+          void saveSettings(next);
+          setShowBoot(true);
+          soundFx.boot(next.soundEnabled);
+        }}
+      />
+    );
+  }
+
+  // Mini Floating Orb Mode
+  if (miniMode) {
+    return (
+      <div className="min-h-screen jb-grid-bg flex flex-col items-center justify-center p-4 select-none">
+        <div className="relative flex flex-col items-center">
+          <ArcReactorOrb
+            state={orbState}
+            audioLevel={audioLevel}
+            size={156}
+            onClick={() => void toggleListening()}
+            title="Click to talk to JB"
+          />
+          <p className="mt-2 text-xs text-cyan-200 tracking-wider">{ORB_STATE_LABELS[orbState]}</p>
+          <div className="mt-3 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleMiniMode}
+              className="px-3 py-1.5 text-xs rounded-lg jb-panel text-slate-200 hover:border-cyan-400/50 flex items-center gap-1.5 cursor-pointer"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              Expand HUD
+            </button>
+            {isRunning && (
+              <button
+                type="button"
+                onClick={emergencyStop}
+                className="px-3 py-1.5 text-xs rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 cursor-pointer"
+              >
+                Stop
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const timeStr = new Date(now).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  const dateStr = new Date(now).toLocaleDateString([], {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  });
+
+  const navItems: Array<{ id: NavTab; label: string }> = [
+    { id: 'console', label: 'Console' },
+    { id: 'protocols', label: 'Protocols' },
+    { id: 'tools', label: 'Tools' },
+    { id: 'memory', label: 'Memory' },
+    { id: 'reminders', label: 'Reminders' },
+    { id: 'plugins', label: 'Plugins' },
+    { id: 'settings', label: 'Settings' },
+  ];
+
+  const paletteCommands: PaletteCommand[] = [
+    ...protocols.map((p) => ({
+      id: `cmd_${p.id}`,
+      label: `Run ${p.name}`,
+      hint: p.description,
+      group: 'Protocol' as const,
+      run: () => void handleSend(p.prompt),
+    })),
+    {
+      id: 'cmd_shot',
+      label: 'Capture Screen',
+      hint: 'Take a screenshot for vision analysis',
+      group: 'Action',
+      run: () => void handleManualScreenshot(),
+    },
+    {
+      id: 'cmd_mini',
+      label: miniMode ? 'Expand Full HUD' : 'Switch to Mini Orb Mode',
+      hint: 'Toggle floating arc-reactor view',
+      group: 'Action',
+      run: () => toggleMiniMode(),
+    },
+    {
+      id: 'cmd_stop',
+      label: 'Emergency Stop Agent',
+      hint: 'Halt active execution and silence speech (Ctrl+Shift+Esc)',
+      group: 'Action',
+      run: () => emergencyStop(),
+    },
+    ...navItems.map((n) => ({
+      id: `nav_${n.id}`,
+      label: `Go to ${n.label}`,
+      hint: `Switch to ${n.label} panel`,
+      group: 'Navigate' as const,
+      run: () => setActiveTab(n.id),
+    })),
+  ];
+
+  return (
+    <div className="min-h-screen flex flex-col jb-grid-bg text-slate-100 overflow-x-hidden">
+      <AnimatePresence>
+        {showBoot && (
+          <BootSequence
+            userName={settings.userName}
+            onComplete={() => {
+              setShowBoot(false);
+              if (settings.autoSpeak) {
+                const msg = settings.userName
+                  ? `JB online. Good to see you, ${settings.userName}.`
+                  : 'JB online. Good to see you.';
+                speakText(msg, {
+                  voiceName: settings.voiceName,
+                  rate: settings.voiceRate,
+                  onStart: () => setOrbState('speaking'),
+                  onEnd: () => setOrbState('idle'),
+                });
+              }
+            }}
+          />
+        )}
+      </AnimatePresence>
+
+      {pendingConfirm && (
+        <SafetyModal
+          request={pendingConfirm}
+          onDecision={(approved) => approvalResolverRef.current?.(approved)}
+          onEmergencyStop={emergencyStop}
+        />
+      )}
+
+      {paletteOpen && (
+        <CommandPalette
+          commands={paletteCommands}
+          onClose={() => setPaletteOpen(false)}
+        />
+      )}
+
+      {/* Top Bar Contract: [Brand] — [Nav links] — [Primary action] */}
+      <header className="jb-drag sticky top-0 z-30 h-14 px-5 md:px-7 flex items-center justify-between gap-6 border-b border-cyan-400/15 bg-[#05080f]/82 backdrop-blur-md">
+        <button
+          type="button"
+          onClick={() => setActiveTab('console')}
+          className="jb-no-drag text-lg font-semibold tracking-[0.22em] text-cyan-200 whitespace-nowrap shrink-0 cursor-pointer"
+          style={{ fontFamily: 'Orbitron, sans-serif' }}
+        >
+          JB
+        </button>
+
+        <nav className="jb-no-drag hidden md:flex items-center gap-6 text-sm font-medium">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer border-b ${
+                activeTab === item.id
+                  ? 'text-cyan-200 border-cyan-400'
+                  : 'text-slate-400 border-transparent hover:text-slate-100'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="jb-no-drag flex items-center gap-2 shrink-0">
+          {isRunning ? (
+            <button
+              type="button"
+              onClick={emergencyStop}
+              className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 hover:bg-rose-500/30 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <OctagonX className="w-3.5 h-3.5" />
+              Stop Agent
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={toggleMiniMode}
+              className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-cyan-400/35 text-cyan-100 hover:bg-cyan-500/15 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              Mini Mode
+            </button>
+          )}
+
+          {inElectron && (
+            <div className="hidden sm:flex items-center gap-1 ml-1 pl-2 border-l border-slate-800">
+              <button
+                type="button"
+                onClick={() => window.jbElectron?.minimizeWindow()}
+                aria-label="Minimize window"
+                className="p-1.5 text-slate-400 hover:text-slate-100 cursor-pointer"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => window.jbElectron?.toggleMaximizeWindow()}
+                aria-label="Maximize window"
+                className="p-1.5 text-slate-400 hover:text-slate-100 cursor-pointer"
+              >
+                <Maximize2 className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => window.jbElectron?.closeWindow()}
+                aria-label="Hide window to tray"
+                className="p-1.5 text-slate-400 hover:text-rose-400 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Mobile tab strip */}
+      <div className="md:hidden flex items-center gap-1 overflow-x-auto px-4 py-2 border-b border-cyan-400/10 bg-[#05080f]/80">
+        {navItems.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => setActiveTab(item.id)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === item.id ? 'bg-cyan-500/20 text-cyan-100' : 'text-slate-400'
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Inline notification banner */}
+      <AnimatePresence>
+        {alertBanner && (
+          <motion.div
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            className="mx-4 md:mx-7 mt-3 px-4 py-2.5 rounded-lg jb-panel border-cyan-400/40 flex items-center justify-between gap-4 text-sm text-cyan-100"
+          >
+            <span>{alertBanner}</span>
+            <button
+              type="button"
+              onClick={() => setAlertBanner(null)}
+              className="text-slate-400 hover:text-slate-100 cursor-pointer"
+              aria-label="Dismiss notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Main Content */}
+      <main className="flex-1 p-4 md:p-6 lg:p-7">
+        {activeTab === 'console' && (
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start max-w-[1600px] mx-auto">
+            {/* LEFT: Clock, Weather & Live System Telemetry */}
+            <aside className="xl:col-span-3 space-y-4">
+              <section className="jb-panel rounded-xl p-5">
+                <p
+                  className="text-3xl font-semibold text-cyan-100 jb-tabular tracking-wider"
+                  style={{ fontFamily: 'Orbitron, sans-serif' }}
+                >
+                  {timeStr}
+                </p>
+                <p className="text-sm text-slate-400 mt-1">
+                  {dateStr}
+                  <span className="mx-2" aria-hidden="true">·</span>
+                  {inElectron ? 'Desktop runtime' : 'Web HUD preview'}
+                </p>
+
+                <div className="mt-4 pt-4 border-t border-cyan-400/12 flex items-center justify-between">
+                  <div className="flex items-center gap-2.5">
+                    <CloudSun className="w-5 h-5 text-cyan-300 shrink-0" />
+                    <div>
+                      <p className="text-sm font-medium text-slate-100">
+                        {weather ? weather.city : settings.weatherCity}
+                      </p>
+                      <p className="text-xs text-slate-400">
+                        {weather ? `${weather.condition} · ${weather.humidity}% humidity` : weatherError || 'Loading weather'}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-2xl font-mono jb-tabular text-cyan-200">
+                    {weather ? `${weather.temperatureC}°` : '—'}
+                  </p>
+                </div>
+              </section>
+
+              <section className="jb-panel rounded-xl p-5 space-y-3.5">
+                <h2 className="text-sm font-semibold text-slate-200 tracking-wide">System Telemetry</h2>
+
+                <TelemetryRow label="CPU Load" value={stats ? `${stats.cpuPercent}%` : '—'} pct={stats?.cpuPercent ?? 0} />
+                <TelemetryRow
+                  label="Memory"
+                  value={stats ? `${stats.ramUsedGb} / ${stats.ramTotalGb} GB` : '—'}
+                  pct={stats?.ramPercent ?? 0}
+                />
+                {stats?.diskUsedPercent !== null && stats?.diskUsedPercent !== undefined && (
+                  <TelemetryRow
+                    label="Disk"
+                    value={`${stats.diskUsedPercent}%`}
+                    pct={stats.diskUsedPercent}
+                  />
+                )}
+
+                <div className="pt-2 border-t border-slate-800/80 space-y-2 text-xs text-slate-300">
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-400">GPU</span>
+                    <span className="font-mono text-right truncate max-w-[160px]">
+                      {stats?.gpuPercent !== null && stats?.gpuPercent !== undefined
+                        ? `${stats.gpuPercent}%`
+                        : stats?.gpuName || '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-400">Battery</span>
+                    <span className="font-mono jb-tabular">
+                      {stats?.batteryPercent !== null && stats?.batteryPercent !== undefined
+                        ? `${stats.batteryPercent}%${stats.batteryCharging ? ' (charging)' : ''}`
+                        : 'AC / N/A'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-400">Network</span>
+                    <span className="font-mono">{stats?.networkStatus || 'Online'}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-400">Active Context</span>
+                    <span className="font-mono truncate max-w-[150px]">{stats?.activeWindow || 'JB HUD'}</span>
+                  </div>
+                </div>
+              </section>
+
+              <section className="jb-panel rounded-xl p-5 space-y-3">
+                <h2 className="text-sm font-semibold text-slate-200 tracking-wide">Quick Controls</h2>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleManualScreenshot()}
+                    className="px-3 py-2 text-xs font-medium rounded-lg border border-cyan-400/30 text-cyan-100 hover:bg-cyan-500/15 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    Capture Screen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateSettings({ autoSpeak: !settings.autoSpeak })}
+                    className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:border-cyan-400/40 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {settings.autoSpeak ? <Volume2 className="w-3.5 h-3.5 text-cyan-300" /> : <VolumeX className="w-3.5 h-3.5" />}
+                    {settings.autoSpeak ? 'Voice On' : 'Voice Off'}
+                  </button>
+                </div>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Provider: <span className="text-slate-200">{settings.provider.providerName}</span>
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  <span className="font-mono text-cyan-300">{settings.provider.model}</span>
+                </p>
+              </section>
+            </aside>
+
+            {/* CENTER: Arc-Reactor Orb, Task Steps, Chat Stream & Composer */}
+            <section className="xl:col-span-6 space-y-4">
+              <div className="jb-panel jb-corner-frame rounded-xl p-5 flex flex-col items-center">
+                <ArcReactorOrb
+                  state={orbState}
+                  audioLevel={audioLevel}
+                  size={212}
+                  onClick={() => void toggleListening()}
+                  title={isListening ? 'Stop listening' : 'Click to talk to JB'}
+                />
+
+                <div className="mt-1 text-center">
+                  <p className="text-sm font-semibold tracking-wider text-cyan-200">
+                    {ORB_STATE_LABELS[orbState]}
+                  </p>
+                  <p className="text-sm text-slate-400 mt-0.5 max-w-md truncate">{statusCaption}</p>
+                </div>
+
+                {steps.length > 0 && (
+                  <div className="mt-4 w-full pt-3 border-t border-cyan-400/12 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs">
+                    {steps.map((s) => (
+                      <span
+                        key={s.id}
+                        className={
+                          s.status === 'active'
+                            ? 'text-cyan-200 font-medium'
+                            : s.status === 'failed'
+                              ? 'text-rose-300'
+                              : 'text-slate-400'
+                        }
+                      >
+                        {s.status === 'done' ? '✓ ' : s.status === 'active' ? '• ' : s.status === 'failed' ? '✕ ' : ''}
+                        {s.label}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="jb-panel rounded-xl flex flex-col h-[400px] lg:h-[430px]">
+                <div className="flex-1 overflow-y-auto p-5 space-y-4 jb-scroll">
+                  {messages.length === 0 ? (
+                    <div className="h-full flex flex-col items-center justify-center text-center px-6">
+                      <p className="text-base text-slate-200">
+                        {settings.userName
+                          ? `Ready when you are, ${settings.userName}.`
+                          : 'Ready when you are.'}
+                      </p>
+                      <p className="text-sm text-slate-400 mt-1 max-w-sm">
+                        Ask a question, click the orb to speak, or capture your screen to let JB inspect it.
+                      </p>
+                      <div className="mt-5 flex flex-wrap justify-center gap-2">
+                        {[
+                          'Remember that my favorite workspace is dark mode',
+                          'Set a 2 minute timer called stretch break',
+                          'Search the web for latest Node.js LTS release',
+                        ].map((prompt) => (
+                          <button
+                            key={prompt}
+                            type="button"
+                            onClick={() => void handleSend(prompt)}
+                            className="px-3 py-1.5 text-xs rounded-lg border border-cyan-400/25 text-cyan-100/90 hover:bg-cyan-500/15 transition-colors cursor-pointer"
+                          >
+                            {prompt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    messages.map((msg) => (
+                      <div
+                        key={msg.id}
+                        className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                      >
+                        <div className="text-[11px] text-slate-500 mb-1 px-1">
+                          {msg.role === 'user' ? settings.userName || 'You' : 'JB'}
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </div>
+                        <div
+                          className={`max-w-[88%] px-4 py-2.5 rounded-xl text-base leading-relaxed whitespace-pre-wrap break-words ${
+                            msg.role === 'user'
+                              ? 'bg-cyan-500/16 border border-cyan-400/30 text-cyan-50'
+                              : 'bg-slate-900/75 border border-slate-700/70 text-slate-100'
+                          }`}
+                        >
+                          {msg.content}
+                          {msg.images?.map((img, i) => (
+                            <img
+                              key={i}
+                              src={`data:${img.mimeType};base64,${img.base64}`}
+                              alt={img.label || 'Captured screen'}
+                              className="mt-2 rounded-lg border border-slate-700 max-h-48 object-contain"
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+
+                {/* Input Composer */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSend();
+                  }}
+                  className="p-3 border-t border-cyan-400/15 flex items-center gap-2"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void toggleListening()}
+                    aria-label={isListening ? 'Stop microphone' : 'Start voice input'}
+                    className={`p-2.5 rounded-lg border transition-colors shrink-0 cursor-pointer ${
+                      isListening
+                        ? 'bg-cyan-500/25 border-cyan-400 text-cyan-100'
+                        : 'border-slate-700/80 text-slate-300 hover:border-cyan-400/45 hover:text-cyan-200'
+                    }`}
+                  >
+                    {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                  </button>
+
+                  <input
+                    value={inputText}
+                    onChange={(e) => setInputText(e.target.value)}
+                    placeholder='Type a command or say "Hey JB"...'
+                    className="flex-1 min-w-0 px-3.5 py-2.5 text-base rounded-lg bg-slate-950/70 border border-slate-700/80 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+                  />
+
+                  <button
+                    type="submit"
+                    disabled={isRunning || !inputText.trim()}
+                    aria-label="Send message"
+                    className="px-4 py-2.5 rounded-lg bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-45"
+                  >
+                    <Send className="w-4 h-4" />
+                    <span className="hidden sm:inline text-sm">Send</span>
+                  </button>
+                </form>
+              </div>
+            </section>
+
+            {/* RIGHT: Live Action Log, Safety Mode & Latest Screen Frame */}
+            <aside className="xl:col-span-3 space-y-4">
+              <section className="jb-panel rounded-xl p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold text-slate-200 tracking-wide">Safety Mode</h2>
+                  <span className="text-xs font-mono text-rose-300">{settings.emergencyHotkey}</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      ['ask_every', 'Ask All'],
+                      ['smart_confirm', 'Smart'],
+                      ['autonomous', 'Auto'],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      onClick={() => updateSettings({ safetyMode: value })}
+                      className={`py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                        settings.safetyMode === value
+                          ? 'bg-cyan-500/20 text-cyan-100 border-cyan-400/50'
+                          : 'bg-slate-950/50 text-slate-400 border-slate-800 hover:text-slate-100'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              {latestScreenshot && (
+                <section className="jb-panel rounded-xl p-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-xs font-semibold text-slate-300">Latest Screen Capture</h2>
+                    <button
+                      type="button"
+                      onClick={() => setLatestScreenshot(null)}
+                      className="text-xs text-slate-500 hover:text-slate-300 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                  <img
+                    src={`data:${latestScreenshot.mimeType};base64,${latestScreenshot.base64}`}
+                    alt="Latest screen capture"
+                    className="w-full rounded-lg border border-slate-800 object-contain max-h-40 bg-slate-950"
+                  />
+                </section>
+              )}
+
+              <section className="jb-panel rounded-xl p-5 flex flex-col h-[380px]">
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-sm font-semibold text-slate-200 tracking-wide">Live Action Log</h2>
+                  {actionLog.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActionLog([])}
+                      className="text-xs text-slate-500 hover:text-slate-200 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex-1 overflow-y-auto space-y-2.5 jb-scroll pr-1">
+                  {actionLog.length === 0 ? (
+                    <p className="text-sm text-slate-500 pt-4">
+                      Every tool call JB performs appears here in real time with risk tier and duration.
+                    </p>
+                  ) : (
+                    actionLog.map((entry) => {
+                      const openUrl =
+                        entry.toolName === 'open_url' && typeof entry.args.url === 'string'
+                          ? entry.args.url
+                          : null;
+                      return (
+                        <div key={entry.id} className="pb-2.5 border-b border-slate-800/70 last:border-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-mono text-cyan-200 truncate">{entry.toolName}</span>
+                            <span
+                              className={`text-[11px] shrink-0 ${
+                                entry.status === 'success'
+                                  ? 'text-emerald-300'
+                                  : entry.status === 'error' || entry.status === 'denied' || entry.status === 'aborted'
+                                    ? 'text-rose-300'
+                                    : entry.status === 'pending'
+                                      ? 'text-amber-300'
+                                      : 'text-cyan-300'
+                              }`}
+                            >
+                              {entry.status}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-300 mt-0.5 leading-snug break-words">{entry.summary}</p>
+                          <p className="text-[11px] text-slate-500 mt-0.5 font-mono jb-tabular">
+                            {new Date(entry.timestamp).toLocaleTimeString()} · {entry.risk}
+                            {entry.durationMs !== undefined ? ` · ${entry.durationMs}ms` : ''}
+                          </p>
+                          {openUrl && /^https?:\/\//i.test(openUrl) && (
+                            <a
+                              href={openUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-xs text-cyan-300 hover:underline mt-1"
+                            >
+                              Open link <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </section>
+            </aside>
+          </div>
+        )}
+
+        {activeTab === 'protocols' && (
+          <ProtocolsPanel
+            protocols={protocols}
+            onRun={(proto) => void handleSend(proto.prompt)}
+            onAdd={(proto) => {
+              setProtocols((prev) => {
+                const next = [...prev, proto];
+                persistProtocols(next);
+                return next;
+              });
+            }}
+            onDelete={(id) => {
+              setProtocols((prev) => {
+                const next = prev.filter((p) => p.id !== id);
+                persistProtocols(next);
+                return next;
+              });
+            }}
+          />
+        )}
+
+        {activeTab === 'tools' && (
+          <ToolsPanel tools={registry.list()} isElectron={inElectron} />
+        )}
+
+        {activeTab === 'memory' && (
+          <>
+            <MemoryPanel
+              memories={memories}
+              onAdd={(key, value, category) => globalThis.__jbMemoryHook?.remember(key, value, category)}
+              onDelete={(id) => {
+                setMemories((prev) => {
+                  const next = prev.filter((m) => m.id !== id);
+                  persistMemories(next);
+                  return next;
+                });
+                void window.jbElectron?.deleteMemory(id);
+              }}
+            />
+            <QuickNotesPanel
+              notes={notes}
+              onAdd={(title, content) => globalThis.__jbNotesHook?.add(title, content)}
+              onDelete={(id) => {
+                setNotes((prev) => {
+                  const next = prev.filter((n) => n.id !== id);
+                  persistNotes(next);
+                  return next;
+                });
+              }}
+            />
+          </>
+        )}
+
+        {activeTab === 'reminders' && (
+          <RemindersPanel
+            reminders={reminders}
+            now={now}
+            onAdd={(title, kind, delaySeconds) =>
+              globalThis.__jbReminderHook?.add(title, kind, Date.now() + delaySeconds * 1000)
+            }
+            onToggle={(id) => {
+              setReminders((prev) => {
+                const next = prev.map((r) => (r.id === id ? { ...r, completed: !r.completed } : r));
+                persistReminders(next);
+                return next;
+              });
+            }}
+            onDelete={(id) => {
+              setReminders((prev) => {
+                const next = prev.filter((r) => r.id !== id);
+                persistReminders(next);
+                return next;
+              });
+            }}
+          />
+        )}
+
+        {activeTab === 'plugins' && (
+          <PluginsPanel
+            plugins={plugins}
+            onToggle={(id) => {
+              setPlugins((prev) => {
+                const next = prev.map((p) => (p.id === id ? { ...p, enabled: !p.enabled } : p));
+                persistPlugins(next);
+                return next;
+              });
+            }}
+            onAdd={(plugin) => {
+              setPlugins((prev) => {
+                const next = [plugin, ...prev];
+                persistPlugins(next);
+                return next;
+              });
+            }}
+            onDelete={(id) => {
+              setPlugins((prev) => {
+                const next = prev.filter((p) => p.id !== id);
+                persistPlugins(next);
+                return next;
+              });
+            }}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsPanel
+            settings={settings}
+            voices={voices}
+            onUpdateSettings={updateSettings}
+            onSaveProvider={handleSaveSetup}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
+
+function TelemetryRow({ label, value, pct }: { label: string; value: string; pct: number }) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between text-xs">
+        <span className="text-slate-400">{label}</span>
+        <span className="font-mono jb-tabular text-cyan-200">{value}</span>
+      </div>
+      <div className="h-1.5 w-full rounded-full bg-slate-900 overflow-hidden">
+        <div
+          className="h-full bg-gradient-to-r from-blue-500 to-cyan-300 transition-[transform] duration-300"
+          style={{ width: `${clamped}%` }}
+        />
+      </div>
+    </div>
+  );
+}

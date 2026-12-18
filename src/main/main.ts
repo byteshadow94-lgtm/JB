@@ -1,0 +1,319 @@
+import * as path from 'path';
+import { callLLM, testProviderConnection } from '../agent/llmClient';
+import type { AgentMessage, JBSettings, ProviderConfig, ToolDefinition } from '../agent/types';
+import { ConfigStore } from './configStore';
+import { MemoryStore } from './memoryStore';
+import { collectSystemStats, executeDesktopTool, getActiveWindowTitle } from './systemControl';
+import { createTrayController } from './tray';
+
+// Dynamically loaded so web builds compile without requiring the Electron binary
+const electron = eval('require')('electron') as any;
+const {
+  app,
+  BrowserWindow,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  safeStorage,
+  screen,
+  desktopCapturer,
+  clipboard,
+  shell,
+  Tray,
+} = electron;
+
+let mainWindow: any = null;
+let tray: any = null;
+let configStore: ConfigStore;
+let memoryStore: MemoryStore;
+let isMiniMode = false;
+
+function mapWeatherCode(code: number): string {
+  if (code === 0) return 'Clear';
+  if (code <= 3) return 'Partly Cloudy';
+  if (code <= 48) return 'Fog';
+  if (code <= 57) return 'Drizzle';
+  if (code <= 67) return 'Rain';
+  if (code <= 77) return 'Snow';
+  if (code <= 82) return 'Rain Showers';
+  if (code <= 86) return 'Snow Showers';
+  if (code >= 95) return 'Thunderstorm';
+  return 'Fair';
+}
+
+function createMainWindow(): void {
+  const { width, height } = screen.getPrimaryDisplay().workAreaSize;
+  mainWindow = new BrowserWindow({
+    width: Math.min(1380, width - 80),
+    height: Math.min(860, height - 60),
+    minWidth: 220,
+    minHeight: 220,
+    frame: false,
+    transparent: true,
+    hasShadow: true,
+    alwaysOnTop: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  const devUrl = process.env.JB_DEV_URL;
+  if (devUrl) {
+    mainWindow.loadURL(devUrl);
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'));
+  }
+
+  mainWindow.on('close', (event: Event) => {
+    if (!app.isQuitting) {
+      event.preventDefault();
+      mainWindow.hide();
+    }
+  });
+}
+
+function applyMiniMode(enabled: boolean): void {
+  if (!mainWindow) return;
+  isMiniMode = enabled;
+  if (enabled) {
+    mainWindow.setSize(220, 220, true);
+    mainWindow.setAlwaysOnTop(true, 'floating');
+  } else {
+    const { width, height } = screen.getPrimaryDisplay().workAreaSize;
+    mainWindow.setSize(Math.min(1380, width - 80), Math.min(860, height - 60), true);
+  }
+}
+
+function registerHotkeys(settings?: JBSettings | null): void {
+  globalShortcut.unregisterAll();
+  const stopKey = settings?.emergencyHotkey || 'CommandOrControl+Shift+Escape';
+  const summonKey = settings?.summonHotkey || 'CommandOrControl+Shift+J';
+
+  try {
+    globalShortcut.register(stopKey, () => {
+      mainWindow?.webContents.send('jb:hotkey:emergency-stop');
+    });
+  } catch {
+    // fallback if OS reserves key
+  }
+
+  try {
+    globalShortcut.register(summonKey, () => {
+      if (!mainWindow) return;
+      if (mainWindow.isVisible()) mainWindow.hide();
+      else {
+        mainWindow.show();
+        mainWindow.focus();
+        mainWindow.webContents.send('jb:hotkey:summon');
+      }
+    });
+  } catch {
+    // ignore
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('jb:config:load', () => configStore.load());
+  ipcMain.handle('jb:config:save', (_e: unknown, settings: JBSettings) => {
+    const result = configStore.save(settings);
+    mainWindow?.setAlwaysOnTop(Boolean(settings.alwaysOnTop), 'floating');
+    app.setLoginItemSettings({ openAtLogin: Boolean(settings.startOnBoot) });
+    registerHotkeys(settings);
+    return result;
+  });
+
+  ipcMain.handle('jb:memory:load', () => memoryStore.getAll());
+  ipcMain.handle('jb:memory:save', (_e: unknown, entry: any) => memoryStore.saveMemory(entry));
+  ipcMain.handle('jb:memory:delete', (_e: unknown, id: string) => memoryStore.deleteMemory(id));
+  ipcMain.handle('jb:reminders:save', (_e: unknown, items: any) => memoryStore.saveReminders(items));
+  ipcMain.handle('jb:conversations:save', (_e: unknown, msgs: any) => memoryStore.saveConversations(msgs));
+
+  ipcMain.handle('jb:system:stats', async () => {
+    const activeWindow = await getActiveWindowTitle();
+    return collectSystemStats(activeWindow);
+  });
+
+  ipcMain.handle('jb:tool:execute', async (_e: unknown, toolName: string, args: Record<string, unknown>) => {
+    return executeDesktopTool(toolName, args, {
+      screen,
+      desktopCapturer,
+      clipboard,
+      shell,
+      Notification,
+    });
+  });
+
+  // Standalone LLM calls directly from Node main process (works in packaged .exe without Express!)
+  ipcMain.handle('jb:llm:test', async (_e: unknown, config: ProviderConfig) => {
+    return testProviderConnection(config);
+  });
+
+  ipcMain.handle(
+    'jb:llm:chat',
+    async (
+      _e: unknown,
+      payload: {
+        config: ProviderConfig;
+        systemPrompt: string;
+        messages: AgentMessage[];
+        tools: ToolDefinition[];
+        maxTokens?: number;
+      }
+    ) => {
+      return callLLM(payload);
+    }
+  );
+
+  ipcMain.handle('jb:weather:fetch', async (_e: unknown, city: string) => {
+    const geoRes = await fetch(
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`
+    );
+    const geo = (await geoRes.json()) as {
+      results?: Array<{ name: string; latitude: number; longitude: number; country_code?: string }>;
+    };
+    const hit = geo.results?.[0];
+    if (!hit) throw new Error(`Location "${city}" not found.`);
+    const wxRes = await fetch(
+      `https://api.open-meteo.com/v1/forecast?latitude=${hit.latitude}&longitude=${hit.longitude}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m`
+    );
+    const wx = (await wxRes.json()) as {
+      current: {
+        temperature_2m: number;
+        relative_humidity_2m: number;
+        weather_code: number;
+        wind_speed_10m: number;
+      };
+    };
+    return {
+      city: hit.country_code ? `${hit.name}, ${hit.country_code}` : hit.name,
+      temperatureC: Math.round(wx.current.temperature_2m),
+      condition: mapWeatherCode(wx.current.weather_code),
+      humidity: Math.round(wx.current.relative_humidity_2m),
+      windKmh: Math.round(wx.current.wind_speed_10m),
+      updatedAt: Date.now(),
+    };
+  });
+
+  ipcMain.handle('jb:web:search', async (_e: unknown, query: string) => {
+    const ddgRes = await fetch(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_redirect=1&no_html=1`
+    );
+    const ddg = (await ddgRes.json()) as {
+      Heading?: string;
+      AbstractText?: string;
+      AbstractURL?: string;
+      RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
+    };
+    const results: Array<{ title: string; snippet: string; url: string }> = [];
+    if (ddg.AbstractText && ddg.AbstractURL) {
+      results.push({ title: ddg.Heading || query, snippet: ddg.AbstractText, url: ddg.AbstractURL });
+    }
+    for (const topic of ddg.RelatedTopics ?? []) {
+      if (topic.Text && topic.FirstURL && results.length < 6) {
+        results.push({
+          title: topic.Text.split(' - ')[0]?.slice(0, 80) || query,
+          snippet: topic.Text,
+          url: topic.FirstURL,
+        });
+      }
+    }
+    return { query, results };
+  });
+
+  ipcMain.handle('jb:web:fetch', async (_e: unknown, rawUrl: string) => {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Only http:// and https:// URLs are permitted.');
+    }
+    const res = await fetch(parsed.toString());
+    const html = await res.text();
+    const text = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 6000);
+    return { url: parsed.toString(), status: res.status, text };
+  });
+
+  ipcMain.handle('jb:notify', (_e: unknown, title: string, body: string) => {
+    if (Notification?.isSupported?.()) {
+      new Notification({ title, body }).show();
+    }
+  });
+
+  ipcMain.handle('jb:window:mini', (_e: unknown, enabled: boolean) => {
+    applyMiniMode(enabled);
+  });
+
+  ipcMain.handle('jb:window:pin', (_e: unknown, enabled: boolean) => {
+    mainWindow?.setAlwaysOnTop(Boolean(enabled), 'floating');
+  });
+
+  ipcMain.handle('jb:system:autostart', (_e: unknown, enabled: boolean) => {
+    app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
+  });
+
+  ipcMain.on('jb:window:minimize', () => mainWindow?.minimize());
+  ipcMain.on('jb:window:maximize', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+  });
+  ipcMain.on('jb:window:hide', () => mainWindow?.hide());
+}
+
+app.whenReady().then(() => {
+  const userDataDir = app.getPath('userData');
+  configStore = new ConfigStore(userDataDir, safeStorage);
+  memoryStore = new MemoryStore(userDataDir);
+
+  registerIpcHandlers();
+  createMainWindow();
+
+  const saved = configStore.load();
+  registerHotkeys(saved);
+
+  tray = createTrayController({
+    Tray,
+    Menu,
+    nativeImage,
+    onToggleShow: () => {
+      if (!mainWindow) return;
+      if (mainWindow.isVisible()) mainWindow.hide();
+      else {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    },
+    onToggleMini: () => {
+      const next = !isMiniMode;
+      applyMiniMode(next);
+      mainWindow?.show();
+      mainWindow?.webContents.send('jb:window:mini-toggle', next);
+    },
+    onEmergencyStop: () => {
+      mainWindow?.webContents.send('jb:hotkey:emergency-stop');
+    },
+    onQuit: () => {
+      app.isQuitting = true;
+      app.quit();
+    },
+  });
+  void tray;
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});

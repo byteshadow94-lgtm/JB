@@ -1,0 +1,6 @@
+{
+  "name": "JB — Desktop AI Assistant",
+  "description": "Jarvis-style desktop AI assistant with first-run multi-provider setup, vision agent loop, voice control, safety confirmations, telemetry HUD, and Electron desktop integration.",
+  "requestFramePermissions": ["microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
