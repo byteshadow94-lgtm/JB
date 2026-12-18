@@ -32,9 +32,9 @@ jobs:
       - name: Install optional desktop automation packages
         shell: pwsh
         run: |
-          npm install --save-optional --legacy-peer-deps screenshot-desktop systeminformation tesseract.js active-win @nut-tree-fork/nut-js
+          npm install --save-optional --legacy-peer-deps screenshot-desktop systeminformation tesseract.js @nut-tree-fork/nut-js
           if ($LASTEXITCODE -ne 0) {
-            Write-Warning "One or more optional native packages failed to install; continuing build (JB loads them optionally)."
+            Write-Warning "One or more optional packages failed to install; continuing build (JB loads them optionally)."
           }
 
       - name: Install Electron and electron-builder
@@ -55,7 +55,7 @@ jobs:
           npx tsc -p tsconfig.electron.json --noEmit
 
       - name: Package Windows installer (.exe)
-        run: npx --no-install electron-builder --win --publish never
+        run: npx --no-install electron-builder --win --publish never --config.npmRebuild=false
 
       - name: Upload JB Windows Installer artifact
         uses: actions/upload-artifact@v4

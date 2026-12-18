@@ -170,6 +170,15 @@ export async function getActiveWindowTitle(): Promise<string> {
       // ignore
     }
   }
+  if (process.platform === 'win32') {
+    return new Promise((resolve) => {
+      const script = `Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public class AW { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int c); }'; $h = [AW]::GetForegroundWindow(); $sb = New-Object System.Text.StringBuilder 256; [void][AW]::GetWindowText($h, $sb, 256); $sb.ToString()`;
+      execFile('powershell.exe', ['-NoProfile', '-Command', script], { timeout: 3000 }, (err, stdout) => {
+        const title = String(stdout ?? '').trim();
+        resolve(!err && title ? title : 'Desktop Session');
+      });
+    });
+  }
   return 'Desktop Session';
 }
 
