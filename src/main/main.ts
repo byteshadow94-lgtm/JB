@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import { callLLM, testProviderConnection } from '../agent/llmClient';
 import type { AgentMessage, JBSettings, ProviderConfig, ToolDefinition } from '../agent/types';
@@ -53,12 +54,12 @@ function createMainWindow(): void {
     height: Math.min(860, height - 60),
     minWidth: 220,
     minHeight: 220,
-    show: !startHidden,
+    show: false,
     frame: false,
-    transparent: true,
+    transparent: false,
     hasShadow: true,
     alwaysOnTop: false,
-    backgroundColor: '#00000000',
+    backgroundColor: '#05080f',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -68,11 +69,48 @@ function createMainWindow(): void {
     },
   });
 
+  mainWindow.once('ready-to-show', () => {
+    if (!startHidden && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_e: unknown, code: number, desc: string, url: string) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const html = `<!doctype html><html><body style="margin:0;background:#05080f;color:#e2e8f0;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;"><div style="max-width:560px;padding:32px;border:1px solid #22d3ee55;border-radius:12px;background:#0b1220;"><h2 style="margin:0 0 12px;color:#67e8f9;">JB failed to load UI</h2><p style="margin:0 0 8px;">Error ${code}: ${desc}</p><p style="margin:0;font-size:12px;color:#94a3b8;word-break:break-all;">${url}</p></div></body></html>`;
+    mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    mainWindow.show();
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_e: unknown, details: { reason?: string }) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const html = `<!doctype html><html><body style="margin:0;background:#05080f;color:#e2e8f0;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;"><div style="max-width:520px;padding:32px;border:1px solid #f43f5e66;border-radius:12px;background:#0b1220;"><h2 style="margin:0 0 10px;color:#fda4af;">JB renderer stopped</h2><p style="margin:0;">Reason: ${details?.reason || 'unknown'}</p></div></body></html>`;
+    mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    mainWindow.show();
+  });
+
   const devUrl = process.env.JB_DEV_URL;
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'));
+    const indexPath = path.join(__dirname, '../../dist/index.html');
+    if (fs.existsSync(indexPath)) {
+      mainWindow.loadFile(indexPath);
+    } else {
+      const html = `<!doctype html><html><body style="margin:0;background:#05080f;color:#e2e8f0;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;"><div style="max-width:520px;padding:32px;border:1px solid #f59e0b66;border-radius:12px;background:#0b1220;"><h2 style="margin:0 0 10px;color:#fcd34d;">UI bundle missing</h2><p style="margin:0;font-size:13px;">Could not find: ${indexPath}</p></div></body></html>`;
+      mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+      mainWindow.show();
+    }
+  }
+
+  // Fallback show timer in case ready-to-show is delayed on slow Windows GPUs
+  if (!startHidden) {
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+        mainWindow.show();
+      }
+    }, 1800);
   }
 
   mainWindow.on('close', (event: Event) => {
@@ -371,32 +409,36 @@ app.whenReady().then(() => {
   syncLoginItem(saved ? Boolean(saved.startOnBoot) : true);
   registerHotkeys(saved);
 
-  tray = createTrayController({
-    Tray,
-    Menu,
-    nativeImage,
-    onToggleShow: () => {
-      if (!mainWindow) return;
-      if (mainWindow.isVisible()) mainWindow.hide();
-      else {
-        mainWindow.show();
-        mainWindow.focus();
-      }
-    },
-    onToggleMini: () => {
-      const next = !isMiniMode;
-      applyMiniMode(next);
-      mainWindow?.show();
-      mainWindow?.webContents.send('jb:window:mini-toggle', next);
-    },
-    onEmergencyStop: () => {
-      mainWindow?.webContents.send('jb:hotkey:emergency-stop');
-    },
-    onQuit: () => {
-      app.isQuitting = true;
-      app.quit();
-    },
-  });
+  try {
+    tray = createTrayController({
+      Tray,
+      Menu,
+      nativeImage,
+      onToggleShow: () => {
+        if (!mainWindow) return;
+        if (mainWindow.isVisible()) mainWindow.hide();
+        else {
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      },
+      onToggleMini: () => {
+        const next = !isMiniMode;
+        applyMiniMode(next);
+        mainWindow?.show();
+        mainWindow?.webContents.send('jb:window:mini-toggle', next);
+      },
+      onEmergencyStop: () => {
+        mainWindow?.webContents.send('jb:hotkey:emergency-stop');
+      },
+      onQuit: () => {
+        app.isQuitting = true;
+        app.quit();
+      },
+    });
+  } catch {
+    tray = null;
+  }
   void tray;
 });
 

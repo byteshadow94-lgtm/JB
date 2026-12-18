@@ -1,5 +1,12 @@
 // Secure preload bridge exposing typed IPC calls to the React renderer
-const { contextBridge, ipcRenderer } = eval('require')('electron') as any;
+const { contextBridge, ipcRenderer } = require('electron') as {
+  contextBridge: { exposeInMainWorld: (name: string, api: Record<string, unknown>) => void };
+  ipcRenderer: {
+    invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
+    send: (channel: string, ...args: unknown[]) => void;
+    on: (channel: string, listener: (...args: unknown[]) => void) => void;
+  };
+};
 
 contextBridge.exposeInMainWorld('jbElectron', {
   isElectron: true,
@@ -35,6 +42,6 @@ contextBridge.exposeInMainWorld('jbElectron', {
     ipcRenderer.on('jb:hotkey:summon', () => cb());
   },
   onMiniToggle: (cb: (enabled: boolean) => void) => {
-    ipcRenderer.on('jb:window:mini-toggle', (_e: unknown, enabled: boolean) => cb(Boolean(enabled)));
+    ipcRenderer.on('jb:window:mini-toggle', (_e: unknown, enabled: unknown) => cb(Boolean(enabled)));
   },
 });

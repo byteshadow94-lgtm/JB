@@ -14,7 +14,8 @@
   "include": [
     "src/main/**/*.ts",
     "src/agent/**/*.ts",
-    "src/tools/**/*.ts"
+    "src/tools/**/*.ts",
+    "src/dev/**/*.ts"
   ],
   "exclude": [
     "src/renderer",

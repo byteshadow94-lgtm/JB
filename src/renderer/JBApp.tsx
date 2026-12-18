@@ -301,24 +301,29 @@ export default function JBApp() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [loadedSettings, stored] = await Promise.all([loadSettings(), loadStoredData()]);
-      if (cancelled) return;
-      if (loadedSettings) {
-        setSettings(loadedSettings);
-        if (loadedSettings.setupCompleted) {
-          setShowBoot(true);
+      try {
+        const [loadedSettings, stored] = await Promise.all([loadSettings(), loadStoredData()]);
+        if (cancelled) return;
+        if (loadedSettings) {
+          setSettings(loadedSettings);
+          if (loadedSettings.setupCompleted) {
+            setShowBoot(true);
+          }
         }
+        setMemories(stored.memories);
+        setReminders(stored.reminders);
+        setMessages(stored.conversations);
+        setPlugins(stored.plugins);
+        setProtocols(stored.protocols);
+        setNotes(stored.notes);
+        setMacros(stored.macros);
+        setAuditLog(stored.auditLog);
+        setDevTasks(stored.devTasks);
+      } catch (err) {
+        console.error('JB hydration failed:', err);
+      } finally {
+        if (!cancelled) setHydrated(true);
       }
-      setMemories(stored.memories);
-      setReminders(stored.reminders);
-      setMessages(stored.conversations);
-      setPlugins(stored.plugins);
-      setProtocols(stored.protocols);
-      setNotes(stored.notes);
-      setMacros(stored.macros);
-      setAuditLog(stored.auditLog);
-      setDevTasks(stored.devTasks);
-      setHydrated(true);
     })();
     return () => {
       cancelled = true;
