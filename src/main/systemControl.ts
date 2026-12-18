@@ -3,6 +3,25 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { SystemStats, ToolResult } from '../agent/types';
+import {
+  clickUIElement,
+  fastFileSearchPC,
+  getUIElementTree,
+  handleDeepProcessManager,
+  handleDeepWindowManage,
+  handleSystemSettings,
+  handleWinget,
+  readRichDocument,
+  setLatestMarkMap,
+} from './deepControl';
+import {
+  getPlatformConnectorResult,
+  getProjectGitStatus,
+  runProjectTests,
+  scaffoldProjectToDesktop,
+  scanDirectoryForSecrets,
+  writeDevProjectFile,
+} from './devStudio';
 
 function tryRequire(moduleName: string): Record<string, any> | null {
   try {
@@ -52,53 +71,6 @@ export function getDisplayScaling(electronScreen: any, monitorIndex = 0): Displa
 
 function psEscape(input: string): string {
   return input.replace(/'/g, "''");
-}
-
-function searchFilesRecursive(
-  rootDir: string,
-  query: string,
-  maxDepth: number,
-  maxResults: number
-): Array<{ path: string; name: string; type: 'file' | 'dir'; sizeBytes: number }> {
-  const needle = query.toLowerCase();
-  const matches: Array<{ path: string; name: string; type: 'file' | 'dir'; sizeBytes: number }> = [];
-  const skipDirs = new Set(['node_modules', '.git', 'Windows', 'System32', '$Recycle.Bin']);
-
-  const walk = (dir: string, depth: number) => {
-    if (depth > maxDepth || matches.length >= maxResults) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (matches.length >= maxResults) break;
-      const fullPath = path.join(dir, entry.name);
-      if (entry.name.toLowerCase().includes(needle)) {
-        let sizeBytes = 0;
-        if (entry.isFile()) {
-          try {
-            sizeBytes = fs.statSync(fullPath).size;
-          } catch {
-            // ignore
-          }
-        }
-        matches.push({
-          path: fullPath,
-          name: entry.name,
-          type: entry.isDirectory() ? 'dir' : 'file',
-          sizeBytes,
-        });
-      }
-      if (entry.isDirectory() && !skipDirs.has(entry.name)) {
-        walk(fullPath, depth + 1);
-      }
-    }
-  };
-
-  walk(rootDir, 0);
-  return matches;
 }
 
 export async function collectSystemStats(activeWindow = 'JB HUD'): Promise<SystemStats> {
@@ -266,6 +238,138 @@ export async function executeDesktopTool(
     };
   }
 
+  if (toolName === 'screenshot_som') {
+    const shot = await executeDesktopTool('screenshot', { monitorIndex }, electron);
+    if (!shot.ok || !shot.imageBase64) return shot;
+    const tree = await getUIElementTree({
+      windowTitle: typeof args.windowTitle === 'string' ? args.windowTitle : undefined,
+      maxElements: Number(args.maxElements ?? 60),
+      clickableOnly: true,
+    });
+    const elements = tree.ok ? tree.elements : [];
+    setLatestMarkMap(elements);
+    return {
+      ok: true,
+      summary: tree.ok
+        ? `Captured screen with ${elements.length} numbered UI mark(s) from "${tree.windowTitle}".`
+        : `Captured screen (UI Automation unavailable: ${tree.error}). Use visual coordinates as fallback.`,
+      imageBase64: shot.imageBase64,
+      imageMimeType: shot.imageMimeType ?? 'image/png',
+      data: {
+        display,
+        windowTitle: tree.windowTitle,
+        uiAutomationAvailable: tree.ok,
+        elements: elements.map((el) => ({
+          markId: el.markId,
+          name: el.name,
+          controlType: el.controlType,
+          automationId: el.automationId,
+          x: el.x,
+          y: el.y,
+          width: el.width,
+          height: el.height,
+          centerX: el.centerX,
+          centerY: el.centerY,
+          enabled: el.enabled,
+        })),
+      },
+    };
+  }
+
+  if (toolName === 'ui_get_tree') {
+    const tree = await getUIElementTree({
+      windowTitle: typeof args.windowTitle === 'string' ? args.windowTitle : undefined,
+      maxElements: Number(args.maxElements ?? 80),
+      clickableOnly: args.clickableOnly !== false,
+    });
+    if (!tree.ok) {
+      return {
+        ok: false,
+        summary: tree.error || 'UI Automation tree unavailable.',
+        error: tree.error,
+      };
+    }
+    return {
+      ok: true,
+      summary: `Read ${tree.elements.length} UI element(s) from "${tree.windowTitle}".`,
+      data: { windowTitle: tree.windowTitle, elements: tree.elements },
+    };
+  }
+
+  if (toolName === 'ui_click_element' || toolName === 'ui_click_mark') {
+    const nut = tryRequire('@nut-tree-fork/nut-js');
+    const nutClick = nut
+      ? async (x: number, y: number) => {
+          const { mouse, Point, Button } = nut;
+          await mouse.setPosition(new Point(Math.round(x), Math.round(y)));
+          await mouse.click(Button.LEFT);
+        }
+      : undefined;
+    return clickUIElement(
+      {
+        markId: typeof args.markId === 'number' ? args.markId : undefined,
+        name: typeof args.name === 'string' ? args.name : undefined,
+        automationId: typeof args.automationId === 'string' ? args.automationId : undefined,
+        controlType: typeof args.controlType === 'string' ? args.controlType : undefined,
+        windowTitle: typeof args.windowTitle === 'string' ? args.windowTitle : undefined,
+      },
+      nutClick
+    );
+  }
+
+  if (toolName === 'system_settings') {
+    return handleSystemSettings(args);
+  }
+
+  if (toolName === 'winget_manage') {
+    return handleWinget(args);
+  }
+
+  if (toolName === 'document_read') {
+    return readRichDocument(args);
+  }
+
+  if (toolName === 'dev_scaffold_project') {
+    return scaffoldProjectToDesktop(
+      {
+        projectName: String(args.projectName ?? 'jb-web-app'),
+        description: String(args.description ?? 'Full-stack web application scaffolded by JB.'),
+        frontend: args.frontend === 'nextjs' ? 'nextjs' : 'react-vite',
+        backend:
+          args.backend === 'fastapi' ? 'fastapi' : args.backend === 'none' ? 'none' : 'express',
+        database:
+          args.database === 'postgres'
+            ? 'postgres'
+            : args.database === 'mongodb'
+              ? 'mongodb'
+              : args.database === 'none'
+                ? 'none'
+                : 'sqlite',
+      },
+      Array.isArray(args.files) ? (args.files as any) : undefined
+    );
+  }
+
+  if (toolName === 'dev_write_file') {
+    return writeDevProjectFile(args);
+  }
+
+  if (toolName === 'dev_run_tests') {
+    return runProjectTests(args);
+  }
+
+  if (toolName === 'dev_git_status') {
+    return getProjectGitStatus(args);
+  }
+
+  if (toolName === 'dev_platform_connect') {
+    return getPlatformConnectorResult(args);
+  }
+
+  if (toolName === 'security_scan_secrets') {
+    return scanDirectoryForSecrets(args);
+  }
+
   if (toolName === 'ocr_screen') {
     const shot = await executeDesktopTool('screenshot', { monitorIndex }, electron);
     if (!shot.ok || !shot.imageBase64) return shot;
@@ -400,17 +504,7 @@ export async function executeDesktopTool(
   }
 
   if (toolName === 'file_search') {
-    const rootDir = path.resolve(String(args.directory || os.homedir()));
-    const query = String(args.query ?? '').trim();
-    if (!query) return { ok: false, summary: 'Search query is required.', error: 'EMPTY_QUERY' };
-    const maxDepth = Math.max(1, Math.min(8, Number(args.maxDepth ?? 4)));
-    const maxResults = Math.max(1, Math.min(50, Number(args.maxResults ?? 20)));
-    const matches = searchFilesRecursive(rootDir, query, maxDepth, maxResults);
-    return {
-      ok: true,
-      summary: `Found ${matches.length} matching file(s) in ${rootDir}.`,
-      data: { matches },
-    };
+    return fastFileSearchPC(args);
   }
 
   if (toolName === 'file_move') {
@@ -458,6 +552,16 @@ export async function executeDesktopTool(
 
   if (toolName === 'window_manage') {
     const action = String(args.action ?? 'restore');
+    if (
+      action === 'list' ||
+      action === 'move' ||
+      action === 'resize' ||
+      action === 'virtual_desktop_next' ||
+      action === 'virtual_desktop_prev' ||
+      action === 'virtual_desktop_new'
+    ) {
+      return handleDeepWindowManage(args);
+    }
     const targetTitle = String(args.title ?? '').trim();
     if (process.platform !== 'win32') {
       return { ok: false, summary: `Window management is currently optimized for Windows.`, error: 'UNSUPPORTED_PLATFORM' };
@@ -514,6 +618,9 @@ export async function executeDesktopTool(
 
   if (toolName === 'process_manager') {
     const action = String(args.action ?? 'list');
+    if (action === 'kill_name' || action === 'start' || action === 'start_admin') {
+      return handleDeepProcessManager(args);
+    }
     if (action === 'kill') {
       const pid = Math.round(Number(args.pid ?? 0));
       if (!Number.isFinite(pid) || pid <= 0) {

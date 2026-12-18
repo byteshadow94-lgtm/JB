@@ -9,6 +9,8 @@ const DANGEROUS_SHELL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\b(netsh|set-net|firewall|sc\s+(stop|delete|config))\b/i, reason: 'Modifies system services or network rules' },
   { pattern: /\b(curl|wget|invoke-webrequest|iwr)\b.*(\||iex|invoke-expression)/i, reason: 'Downloads and executes remote code' },
   { pattern: /\b(npm\s+install\s+-g|winget\s+(install|uninstall)|choco\s+(install|uninstall))\b/i, reason: 'Installs or removes software globally' },
+  { pattern: /\b(git\s+push|vercel\s+--prod|netlify\s+deploy|firebase\s+deploy)\b/i, reason: 'Pushes code or deploys to production' },
+  { pattern: /\b(drop\s+table|drop\s+database|truncate\s+table|prisma\s+migrate\s+reset)\b/i, reason: 'Modifies or deletes database data' },
   { pattern: /\b(sudo|chmod|chown|mkfs|dd)\b/i, reason: 'Privileged system command' },
 ];
 
@@ -67,10 +69,57 @@ export function classifyToolRisk(
     };
   }
 
-  if (name === 'process_manager' && args.action === 'kill') {
+  if (name === 'process_manager') {
+    const action = String(args.action ?? 'list');
+    if (action === 'kill' || action === 'kill_name') {
+      const target = action === 'kill' ? `PID ${String(args.pid ?? 'unknown')}` : `"${String(args.name ?? 'unknown')}"`;
+      return {
+        risk: 'dangerous',
+        reason: `Terminate process ${target} (unsaved work may be lost)`,
+      };
+    }
+    if (action === 'start_admin') {
+      return {
+        risk: 'dangerous',
+        reason: `Launch "${String(args.command ?? args.name ?? 'program')}" with administrator privileges (UAC)`,
+      };
+    }
+    if (action === 'start') {
+      return {
+        risk: 'confirm',
+        reason: `Start process "${String(args.command ?? args.name ?? 'program')}"`,
+      };
+    }
+    return { risk: 'safe', reason: 'List running processes (read-only).' };
+  }
+
+  if (name === 'winget_manage') {
+    const action = String(args.action ?? 'search');
+    const pkg = String(args.package ?? '');
+    if (action === 'install' || action === 'uninstall') {
+      return {
+        risk: 'dangerous',
+        reason: `${action === 'install' ? 'Install' : 'Uninstall'} software package "${pkg}" via winget`,
+      };
+    }
+    return { risk: 'safe', reason: `Query winget (${action}).` };
+  }
+
+  if (name === 'system_settings') {
+    const action = String(args.action ?? 'read');
+    if (action === 'write') {
+      return {
+        risk: 'confirm',
+        reason: `Change Windows setting "${String(args.setting ?? 'unknown')}" to "${String(args.value ?? '')}"`,
+      };
+    }
+    return { risk: 'safe', reason: `Read or open Windows setting "${String(args.setting ?? 'unknown')}".` };
+  }
+
+  if (name === 'macro_run') {
     return {
-      risk: 'dangerous',
-      reason: `Terminate process PID ${String(args.pid ?? 'unknown')} (unsaved work may be lost)`,
+      risk: 'confirm',
+      reason: `Replay recorded macro "${String(args.name ?? args.id ?? 'skill')}"`,
     };
   }
 

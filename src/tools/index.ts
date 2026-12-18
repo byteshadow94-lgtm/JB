@@ -38,9 +38,27 @@ import { ocrScreenTool } from './ocrScreen';
 import { recallMemoryTool, rememberFactTool } from './memoryTools';
 import { createReminderTool, listRemindersTool } from './reminderTools';
 import { listNotesTool, saveNoteTool } from './notesTool';
+import { uiClickElementTool, uiGetTreeTool } from './uiAutomation';
+import { screenshotSomTool, uiClickMarkTool } from './setOfMarks';
+import { systemSettingsTool } from './systemSettings';
+import { wingetTool } from './wingetTool';
+import { documentReadTool } from './documentRead';
+import { macroListTool, macroRunTool } from './macroTool';
+import {
+  devGitStatusTool,
+  devPlatformConnectTool,
+  devRunTestsTool,
+  devScaffoldProjectTool,
+  devWriteFileTool,
+  securityScanSecretsTool,
+} from './devStudioTools';
 
 export const ALL_CORE_TOOLS: ToolDefinition[] = [
   screenshotTool,
+  screenshotSomTool,
+  uiGetTreeTool,
+  uiClickElementTool,
+  uiClickMarkTool,
   listMonitorsTool,
   ocrScreenTool,
   mouseMoveTool,
@@ -57,6 +75,7 @@ export const ALL_CORE_TOOLS: ToolDefinition[] = [
   listRunningAppsTool,
   focusWindowTool,
   windowManageTool,
+  wingetTool,
   runShellTool,
   fileReadTool,
   fileWriteTool,
@@ -64,6 +83,13 @@ export const ALL_CORE_TOOLS: ToolDefinition[] = [
   fileSearchTool,
   fileMoveTool,
   fileDeleteTool,
+  documentReadTool,
+  devScaffoldProjectTool,
+  devWriteFileTool,
+  devRunTestsTool,
+  devGitStatusTool,
+  devPlatformConnectTool,
+  securityScanSecretsTool,
   openUrlTool,
   webSearchTool,
   webFetchTool,
@@ -73,6 +99,7 @@ export const ALL_CORE_TOOLS: ToolDefinition[] = [
   brightnessControlTool,
   mediaControlTool,
   processManagerTool,
+  systemSettingsTool,
   systemDiagnosticsTool,
   desktopNotifyTool,
   powerControlTool,
@@ -82,4 +109,6 @@ export const ALL_CORE_TOOLS: ToolDefinition[] = [
   listRemindersTool,
   saveNoteTool,
   listNotesTool,
+  macroListTool,
+  macroRunTool,
 ];

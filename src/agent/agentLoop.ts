@@ -13,6 +13,7 @@ import type {
   MemoryEntry,
   PendingConfirmation,
   ToolExecutionContext,
+  UIElementNode,
 } from './types';
 
 export interface AgentRunOptions {
@@ -29,6 +30,12 @@ export interface AgentRunOptions {
   customFetch?: typeof fetch;
   callLLMOverride?: typeof callLLM;
   initialImages?: Array<{ base64: string; mimeType: string; label?: string }>;
+  annotateSomImage?: (
+    base64: string,
+    mimeType: string,
+    elements: UIElementNode[],
+    display?: { x?: number; y?: number; width?: number; height?: number; scaleFactor?: number }
+  ) => Promise<{ base64: string; mimeType: string }>;
 }
 
 export function buildSystemPrompt(
@@ -55,10 +62,12 @@ export function buildSystemPrompt(
     `Safety mode: ${settings.safetyMode}. Dangerous actions always require confirmation.`,
     `Persistent memory about ${userName}:\n${memoryBlock}`,
     `Agent loop rules:`,
-    `1. When asked to inspect or act on the screen, call screenshot first so you can see the current state.`,
+    `1. When interacting with Windows apps, prefer ui_get_tree + ui_click_element (semantic control names) or screenshot_som + ui_click_mark (numbered elements) before blind coordinate clicking. Fall back to screenshot + vision click if no UI Automation element matches.`,
     `2. Execute only the tools needed to accomplish the goal, verify results, and summarize clearly when done.`,
     `3. If a tool reports it is desktop-only while in Web Preview mode, explain clearly that it works in the Electron desktop build and offer a web-compatible alternative if available.`,
     `4. Never claim an action succeeded unless the tool returned ok: true.`,
+    `5. Use window_manage for window layout/virtual desktops, process_manager for processes/admin launches, system_settings for allowlisted Windows settings, winget_manage for software install/uninstall, file_search (Everything CLI) + document_read for PDFs/DOCX/XLSX/images, and macro_list/macro_run for saved macros.`,
+    `6. For software building, use dev_scaffold_project, dev_write_file, dev_run_tests, dev_git_status, and dev_platform_connect. For security, only assist with defensive checks (security_scan_secrets for catching leaked credentials, code hardening, and report formatting). Refuse requests to run offensive scanning, exploitation, or brand/login impersonation.`,
   ].join('\n\n');
 }
 
@@ -77,6 +86,7 @@ export async function runAgentLoop(options: AgentRunOptions): Promise<AgentMessa
     customFetch,
     callLLMOverride,
     initialImages,
+    annotateSomImage,
   } = options;
 
   const workingMessages: AgentMessage[] = [
@@ -267,11 +277,29 @@ export async function runAgentLoop(options: AgentRunOptions): Promise<AgentMessa
         },
       });
 
-      if (result.imageBase64 && result.imageMimeType) {
+      let frameBase64 = result.imageBase64;
+      let frameMimeType = result.imageMimeType;
+      const somPayload =
+        result.data && typeof result.data === 'object'
+          ? (result.data as {
+              elements?: UIElementNode[];
+              display?: { x?: number; y?: number; width?: number; height?: number; scaleFactor?: number };
+            })
+          : undefined;
+      const somElements = Array.isArray(somPayload?.elements) ? somPayload.elements : undefined;
+
+      if (frameBase64 && frameMimeType && somElements?.length && annotateSomImage) {
+        const annotated = await annotateSomImage(frameBase64, frameMimeType, somElements, somPayload?.display);
+        frameBase64 = annotated.base64;
+        frameMimeType = annotated.mimeType;
+      }
+
+      if (frameBase64 && frameMimeType) {
         onEvent({
           type: 'screenshot',
-          base64: result.imageBase64,
-          mimeType: result.imageMimeType,
+          base64: frameBase64,
+          mimeType: frameMimeType,
+          somElements,
         });
       }
 
@@ -290,17 +318,19 @@ export async function runAgentLoop(options: AgentRunOptions): Promise<AgentMessa
         timestamp: Date.now(),
       });
 
-      // Attach fresh screenshot image so vision models see the screen on next turn
-      if (result.imageBase64 && result.imageMimeType && settings.provider.supportsVision) {
+      // Attach fresh (and Set-of-Marks annotated when available) screenshot image for vision models
+      if (frameBase64 && frameMimeType && settings.provider.supportsVision) {
         workingMessages.push({
           id: `user_img_${Date.now()}`,
           role: 'user',
-          content: `Here is the captured screen from ${tc.name}. Continue the task based on what you see.`,
+          content: somElements?.length
+            ? `Here is the Set-of-Marks annotated screen from ${tc.name} (${somElements.length} numbered controls). Call ui_click_mark with the matching markId or continue the task.`
+            : `Here is the captured screen from ${tc.name}. Continue the task based on what you see.`,
           timestamp: Date.now(),
           images: [
             {
-              base64: result.imageBase64,
-              mimeType: result.imageMimeType,
+              base64: frameBase64,
+              mimeType: frameMimeType,
               label: tc.name,
             },
           ],

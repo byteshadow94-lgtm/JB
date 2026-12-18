@@ -1,8 +1,11 @@
 import type {
   AgentMessage,
+  AuditLogEntry,
+  BackgroundCodingTask,
   ConnectionTestResult,
   JBSettings,
   LLMChatResponse,
+  MacroSkill,
   MemoryEntry,
   PluginDefinition,
   ProtocolRoutine,
@@ -184,6 +187,9 @@ const STORAGE_KEYS = {
   plugins: 'jb_assistant_plugins_v1',
   protocols: 'jb_assistant_protocols_v1',
   notes: 'jb_assistant_notes_v1',
+  macros: 'jb_assistant_macros_v1',
+  auditLog: 'jb_assistant_audit_v1',
+  devTasks: 'jb_assistant_dev_tasks_v1',
 };
 
 export function isElectronRuntime(): boolean {
@@ -218,6 +224,9 @@ export async function loadStoredData(): Promise<{
   plugins: PluginDefinition[];
   protocols: ProtocolRoutine[];
   notes: QuickNote[];
+  macros: MacroSkill[];
+  auditLog: AuditLogEntry[];
+  devTasks: BackgroundCodingTask[];
 }> {
   const readJson = <T,>(key: string, fallback: T): T => {
     try {
@@ -234,6 +243,9 @@ export async function loadStoredData(): Promise<{
       plugins: readJson<PluginDefinition[]>(STORAGE_KEYS.plugins, DEFAULT_PLUGINS),
       protocols: readJson<ProtocolRoutine[]>(STORAGE_KEYS.protocols, DEFAULT_PROTOCOLS),
       notes: readJson<QuickNote[]>(STORAGE_KEYS.notes, []),
+      macros: readJson<MacroSkill[]>(STORAGE_KEYS.macros, []),
+      auditLog: readJson<AuditLogEntry[]>(STORAGE_KEYS.auditLog, []),
+      devTasks: readJson<BackgroundCodingTask[]>(STORAGE_KEYS.devTasks, []),
     };
   }
   return {
@@ -243,6 +255,9 @@ export async function loadStoredData(): Promise<{
     plugins: readJson<PluginDefinition[]>(STORAGE_KEYS.plugins, DEFAULT_PLUGINS),
     protocols: readJson<ProtocolRoutine[]>(STORAGE_KEYS.protocols, DEFAULT_PROTOCOLS),
     notes: readJson<QuickNote[]>(STORAGE_KEYS.notes, []),
+    macros: readJson<MacroSkill[]>(STORAGE_KEYS.macros, []),
+    auditLog: readJson<AuditLogEntry[]>(STORAGE_KEYS.auditLog, []),
+    devTasks: readJson<BackgroundCodingTask[]>(STORAGE_KEYS.devTasks, []),
   };
 }
 
@@ -279,4 +294,16 @@ export function persistProtocols(protocols: ProtocolRoutine[]): void {
 
 export function persistNotes(notes: QuickNote[]): void {
   localStorage.setItem(STORAGE_KEYS.notes, JSON.stringify(notes));
+}
+
+export function persistMacros(macros: MacroSkill[]): void {
+  localStorage.setItem(STORAGE_KEYS.macros, JSON.stringify(macros));
+}
+
+export function persistAuditLog(entries: AuditLogEntry[]): void {
+  localStorage.setItem(STORAGE_KEYS.auditLog, JSON.stringify(entries.slice(0, 200)));
+}
+
+export function persistDevTasks(tasks: BackgroundCodingTask[]): void {
+  localStorage.setItem(STORAGE_KEYS.devTasks, JSON.stringify(tasks.slice(0, 40)));
 }

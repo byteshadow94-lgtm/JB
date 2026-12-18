@@ -198,6 +198,37 @@ export interface QuickNote {
   createdAt: number;
 }
 
+export interface UIElementNode {
+  markId: number;
+  name: string;
+  controlType: string;
+  automationId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  centerX: number;
+  centerY: number;
+  enabled: boolean;
+}
+
+export interface MacroStep {
+  id: string;
+  type: 'click' | 'double_click' | 'type_text' | 'hotkey' | 'wait' | 'ui_click';
+  label: string;
+  args: Record<string, unknown>;
+  delayMs: number;
+}
+
+export interface MacroSkill {
+  id: string;
+  name: string;
+  description: string;
+  triggerPhrase: string;
+  steps: MacroStep[];
+  createdAt: number;
+}
+
 export interface WeatherInfo {
   city: string;
   temperatureC: number;
@@ -231,7 +262,69 @@ export type AgentEvent =
   | { type: 'log'; entry: ActionLogEntry }
   | { type: 'confirm_required'; request: PendingConfirmation }
   | { type: 'assistant_message'; content: string; modelUsed?: string }
-  | { type: 'screenshot'; base64: string; mimeType: string }
+  | { type: 'screenshot'; base64: string; mimeType: string; somElements?: UIElementNode[] }
   | { type: 'done'; summary: string }
   | { type: 'aborted'; reason: string }
   | { type: 'error'; message: string };
+
+export type DevFrontendStack = 'react-vite' | 'nextjs';
+export type DevBackendStack = 'express' | 'fastapi' | 'none';
+export type DevDatabaseStack = 'sqlite' | 'postgres' | 'mongodb' | 'none';
+
+export interface DevProjectConfig {
+  projectName: string;
+  description: string;
+  frontend: DevFrontendStack;
+  backend: DevBackendStack;
+  database: DevDatabaseStack;
+  platform?: 'vercel' | 'netlify' | 'github' | 'supabase' | 'firebase';
+}
+
+export interface GeneratedProjectFile {
+  path: string;
+  content: string;
+  language: string;
+  previousContent?: string;
+}
+
+export interface BackgroundCodingTask {
+  id: string;
+  title: string;
+  projectName: string;
+  status: 'queued' | 'running' | 'review' | 'approved' | 'failed';
+  progressPct: number;
+  summary: string;
+  files: GeneratedProjectFile[];
+  testResult?: { passed: boolean; output: string };
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SecretFinding {
+  id: string;
+  rule: string;
+  severity: 'high' | 'medium' | 'low';
+  filePath: string;
+  line: number;
+  preview: string;
+}
+
+export interface BugBountyReportDraft {
+  title: string;
+  target: string;
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
+  summary: string;
+  stepsToReproduce: string;
+  impact: string;
+  remediation: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: number;
+  category: 'dev' | 'deploy' | 'database' | 'git' | 'secrets' | 'migration' | 'safety';
+  action: string;
+  target: string;
+  status: 'completed' | 'approved' | 'denied' | 'blocked' | 'error';
+  detail: string;
+}

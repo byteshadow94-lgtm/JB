@@ -3,7 +3,8 @@ import { runDesktopAction } from './_bridge';
 
 export const fileSearchTool: ToolDefinition = {
   name: 'file_search',
-  description: 'Recursively searches local folders by filename substring (skips node_modules, .git, and system folders).',
+  description:
+    'Searches files across the whole PC instantly using Voidtools Everything CLI (es.exe) when installed, with a recursive directory scan fallback.',
   category: 'files',
   riskLevel: 'safe',
   desktopOnly: true,

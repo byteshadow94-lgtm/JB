@@ -22,7 +22,12 @@ import type {
   ActionLogEntry,
   AgentMessage,
   AgentTaskStep,
+  AuditLogEntry,
+  BackgroundCodingTask,
+  DevProjectConfig,
+  GeneratedProjectFile,
   JBSettings,
+  MacroSkill,
   MemoryEntry,
   OrbState,
   PendingConfirmation,
@@ -38,6 +43,7 @@ import { ALL_CORE_TOOLS } from '../tools';
 import { ArcReactorOrb } from './components/ArcReactorOrb';
 import { BootSequence } from './components/BootSequence';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+import { DevStudioPanel } from './components/DevStudioPanel';
 import {
   MemoryPanel,
   PluginsPanel,
@@ -47,15 +53,21 @@ import {
   SettingsPanel,
   ToolsPanel,
 } from './components/HudPanels';
+import { MacroPanel } from './components/MacroPanel';
 import { SafetyModal } from './components/SafetyModal';
+import { SecOpsPanel } from './components/SecOpsPanel';
 import { SetupScreen } from './components/SetupScreen';
+import { annotateScreenshotWithMarks } from './somAnnotator';
 import { soundFx } from './soundFx';
 import {
   DEFAULT_SETTINGS,
   isElectronRuntime,
   loadSettings,
   loadStoredData,
+  persistAuditLog,
   persistConversations,
+  persistDevTasks,
+  persistMacros,
   persistMemories,
   persistNotes,
   persistPlugins,
@@ -72,7 +84,7 @@ import {
   speakText,
 } from './voice';
 
-type NavTab = 'console' | 'protocols' | 'tools' | 'memory' | 'reminders' | 'plugins' | 'settings';
+type NavTab = 'console' | 'dev' | 'secops' | 'protocols' | 'tools' | 'memory' | 'reminders' | 'plugins' | 'settings';
 
 const ORB_STATE_LABELS: Record<OrbState, string> = {
   booting: 'Initializing',
@@ -102,8 +114,19 @@ export default function JBApp() {
   const [plugins, setPlugins] = useState<PluginDefinition[]>([]);
   const [protocols, setProtocols] = useState<ProtocolRoutine[]>([]);
   const [notes, setNotes] = useState<QuickNote[]>([]);
+  const [macros, setMacros] = useState<MacroSkill[]>([]);
+  const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
+  const [devTasks, setDevTasks] = useState<BackgroundCodingTask[]>([]);
+  const [externalDevProject, setExternalDevProject] = useState<{
+    config: DevProjectConfig;
+    files: GeneratedProjectFile[];
+  } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [latestScreenshot, setLatestScreenshot] = useState<{ base64: string; mimeType: string } | null>(null);
+  const [latestScreenshot, setLatestScreenshot] = useState<{
+    base64: string;
+    mimeType: string;
+    somCount?: number;
+  } | null>(null);
 
   const [orbState, setOrbState] = useState<OrbState>('idle');
   const [statusCaption, setStatusCaption] = useState('JB is standing by.');
@@ -210,7 +233,69 @@ export default function JBApp() {
       },
       list: () => notes,
     };
-  }, [inElectron, memories, notes, reminders]);
+
+    globalThis.__jbMacroHook = {
+      list: () => macros,
+      run: async (nameOrId) => {
+        const needle = nameOrId.toLowerCase();
+        const skill = macros.find((m) => m.id === nameOrId || m.name.toLowerCase() === needle);
+        if (!skill) {
+          return { ok: false, summary: `No saved macro matched "${nameOrId}".` };
+        }
+        let executed = 0;
+        for (const step of skill.steps) {
+          if (step.delayMs > 0) {
+            await new Promise((r) => setTimeout(r, Math.min(step.delayMs, 5000)));
+          }
+          if (step.type === 'wait') {
+            executed += 1;
+            continue;
+          }
+          const toolName = step.type === 'ui_click' ? 'ui_click_element' : step.type;
+          const res = await registry.execute(toolName, step.args, {
+            signal: abortRef.current?.signal ?? new AbortController().signal,
+            platform: inElectron ? 'electron' : 'web',
+          });
+          const entry: ActionLogEntry = {
+            id: `mac_${Date.now()}_${executed}`,
+            timestamp: Date.now(),
+            toolName,
+            args: step.args,
+            risk: 'confirm',
+            status: res.ok ? 'success' : 'error',
+            summary: `[Macro: ${skill.name}] ${res.summary}`,
+          };
+          setActionLog((prev) => [entry, ...prev].slice(0, 60));
+          if (!res.ok) {
+            return { ok: false, summary: `Macro "${skill.name}" stopped at step ${executed + 1}: ${res.summary}`, stepsExecuted: executed };
+          }
+          executed += 1;
+        }
+        return { ok: true, summary: `Replayed macro "${skill.name}" (${executed} step(s)).`, stepsExecuted: executed };
+      },
+    };
+
+    globalThis.__jbDevHook = {
+      loadProject: (config, files) => {
+        setExternalDevProject({ config, files });
+        setActiveTab('dev');
+      },
+      logAudit: (entry) => {
+        setAuditLog((prev) => {
+          const next: AuditLogEntry[] = [
+            {
+              ...entry,
+              id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: Date.now(),
+            },
+            ...prev,
+          ].slice(0, 200);
+          persistAuditLog(next);
+          return next;
+        });
+      },
+    };
+  }, [inElectron, macros, memories, notes, registry, reminders]);
 
   // Hydrate settings & persisted records on mount
   useEffect(() => {
@@ -230,6 +315,9 @@ export default function JBApp() {
       setPlugins(stored.plugins);
       setProtocols(stored.protocols);
       setNotes(stored.notes);
+      setMacros(stored.macros);
+      setAuditLog(stored.auditLog);
+      setDevTasks(stored.devTasks);
       setHydrated(true);
     })();
     return () => {
@@ -402,8 +490,21 @@ export default function JBApp() {
         return;
       }
 
-      // Check if user triggered a saved Jarvis Protocol phrase
+      // Check if user triggered a saved Jarvis Protocol or Macro Skill phrase
       const normalizedPrompt = prompt.toLowerCase();
+      const matchedMacro = macros.find(
+        (m) => normalizedPrompt === m.triggerPhrase.toLowerCase() || normalizedPrompt === `replay ${m.name.toLowerCase()}`
+      );
+      if (matchedMacro && !attachedImage) {
+        setInputText('');
+        setActiveTab('console');
+        setStatusCaption(`Replaying macro: ${matchedMacro.name}`);
+        const res = await globalThis.__jbMacroHook?.run(matchedMacro.id);
+        setAlertBanner(res?.summary || `Macro "${matchedMacro.name}" finished.`);
+        setStatusCaption('Ready.');
+        return;
+      }
+
       const matchedProtocol = protocols.find(
         (p) => normalizedPrompt === p.triggerPhrase.toLowerCase() || normalizedPrompt === `run ${p.name.toLowerCase()}`
       );
@@ -489,6 +590,7 @@ export default function JBApp() {
           platform: inElectron ? 'electron' : 'web',
           callLLMOverride: inElectron && settings.provider.preset === 'ollama' ? undefined : callLLMViaProxy,
           initialImages: attachedImage ? [attachedImage] : undefined,
+          annotateSomImage: annotateScreenshotWithMarks,
           requestApproval: (req) =>
             new Promise<boolean>((resolve) => {
               soundFx.confirm(settings.soundEnabled);
@@ -529,7 +631,11 @@ export default function JBApp() {
                 return [event.entry, ...prev].slice(0, 60);
               });
             } else if (event.type === 'screenshot') {
-              setLatestScreenshot({ base64: event.base64, mimeType: event.mimeType });
+              setLatestScreenshot({
+                base64: event.base64,
+                mimeType: event.mimeType,
+                somCount: event.somElements?.length,
+              });
             } else if (event.type === 'assistant_message') {
               const asst: AgentMessage = {
                 id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -574,7 +680,7 @@ export default function JBApp() {
         abortRef.current = null;
       }
     },
-    [inElectron, inputText, isRunning, memories, messages, protocols, registry, settings, stats?.activeWindow]
+    [inElectron, inputText, isRunning, macros, memories, messages, protocols, registry, settings, stats?.activeWindow]
   );
 
   const toggleListening = useCallback(async () => {
@@ -854,6 +960,8 @@ export default function JBApp() {
 
   const navItems: Array<{ id: NavTab; label: string }> = [
     { id: 'console', label: 'Console' },
+    { id: 'dev', label: 'Dev' },
+    { id: 'secops', label: 'SecOps' },
     { id: 'protocols', label: 'Protocols' },
     { id: 'tools', label: 'Tools' },
     { id: 'memory', label: 'Memory' },
@@ -869,6 +977,18 @@ export default function JBApp() {
       hint: p.description,
       group: 'Protocol' as const,
       run: () => void handleSend(p.prompt),
+    })),
+    ...macros.map((m) => ({
+      id: `cmd_${m.id}`,
+      label: `Replay ${m.name}`,
+      hint: `${m.steps.length}-step macro · "${m.triggerPhrase}"`,
+      group: 'Protocol' as const,
+      run: () => {
+        void (async () => {
+          const res = await globalThis.__jbMacroHook?.run(m.id);
+          setAlertBanner(res?.summary || `Macro "${m.name}" finished.`);
+        })();
+      },
     })),
     {
       id: 'cmd_shot',
@@ -927,7 +1047,18 @@ export default function JBApp() {
       {pendingConfirm && (
         <SafetyModal
           request={pendingConfirm}
-          onDecision={(approved) => approvalResolverRef.current?.(approved)}
+          onDecision={(approved) => {
+            if (pendingConfirm) {
+              globalThis.__jbDevHook?.logAudit({
+                category: 'safety',
+                action: pendingConfirm.toolCall.name,
+                target: pendingConfirm.risk,
+                status: approved ? 'approved' : 'denied',
+                detail: pendingConfirm.reason,
+              });
+            }
+            approvalResolverRef.current?.(approved);
+          }}
           onEmergencyStop={emergencyStop}
         />
       )}
@@ -950,7 +1081,7 @@ export default function JBApp() {
           JB
         </button>
 
-        <nav className="jb-no-drag hidden md:flex items-center gap-6 text-sm font-medium">
+        <nav className="jb-no-drag hidden md:flex items-center gap-4 text-[13px] font-medium">
           {navItems.map((item) => (
             <button
               key={item.id}
@@ -1344,7 +1475,11 @@ export default function JBApp() {
               {latestScreenshot && (
                 <section className="jb-panel rounded-xl p-4 space-y-2">
                   <div className="flex items-center justify-between">
-                    <h2 className="text-xs font-semibold text-slate-300">Latest Screen Capture</h2>
+                    <h2 className="text-xs font-semibold text-slate-300">
+                      {latestScreenshot.somCount
+                        ? `Screen Capture · ${latestScreenshot.somCount} Marks`
+                        : 'Latest Screen Capture'}
+                    </h2>
                     <button
                       type="button"
                       onClick={() => setLatestScreenshot(null)}
@@ -1429,25 +1564,82 @@ export default function JBApp() {
           </div>
         )}
 
-        {activeTab === 'protocols' && (
-          <ProtocolsPanel
-            protocols={protocols}
-            onRun={(proto) => void handleSend(proto.prompt)}
-            onAdd={(proto) => {
-              setProtocols((prev) => {
-                const next = [...prev, proto];
-                persistProtocols(next);
-                return next;
-              });
+        {activeTab === 'dev' && (
+          <DevStudioPanel
+            isElectron={inElectron}
+            tasks={devTasks}
+            externalProject={externalDevProject}
+            onUpdateTasks={(next) => {
+              setDevTasks(next);
+              persistDevTasks(next);
             }}
-            onDelete={(id) => {
-              setProtocols((prev) => {
-                const next = prev.filter((p) => p.id !== id);
-                persistProtocols(next);
-                return next;
-              });
-            }}
+            onAudit={(entry) => globalThis.__jbDevHook?.logAudit(entry)}
+            onExecuteDesktopTool={(name, args) =>
+              registry.execute(name, args, {
+                signal: abortRef.current?.signal ?? new AbortController().signal,
+                platform: inElectron ? 'electron' : 'web',
+              })
+            }
           />
+        )}
+
+        {activeTab === 'secops' && (
+          <SecOpsPanel
+            auditLog={auditLog}
+            onClearAudit={() => {
+              setAuditLog([]);
+              persistAuditLog([]);
+            }}
+            onAudit={(entry) => globalThis.__jbDevHook?.logAudit(entry)}
+          />
+        )}
+
+        {activeTab === 'protocols' && (
+          <>
+            <ProtocolsPanel
+              protocols={protocols}
+              onRun={(proto) => void handleSend(proto.prompt)}
+              onAdd={(proto) => {
+                setProtocols((prev) => {
+                  const next = [...prev, proto];
+                  persistProtocols(next);
+                  return next;
+                });
+              }}
+              onDelete={(id) => {
+                setProtocols((prev) => {
+                  const next = prev.filter((p) => p.id !== id);
+                  persistProtocols(next);
+                  return next;
+                });
+              }}
+            />
+            <MacroPanel
+              macros={macros}
+              isElectron={inElectron}
+              onSave={(macro) => {
+                setMacros((prev) => {
+                  const next = [macro, ...prev];
+                  persistMacros(next);
+                  return next;
+                });
+                setAlertBanner(`Saved macro skill "${macro.name}".`);
+              }}
+              onDelete={(id) => {
+                setMacros((prev) => {
+                  const next = prev.filter((m) => m.id !== id);
+                  persistMacros(next);
+                  return next;
+                });
+              }}
+              onReplay={(macro) => {
+                void (async () => {
+                  const res = await globalThis.__jbMacroHook?.run(macro.id);
+                  setAlertBanner(res?.summary || `Macro "${macro.name}" completed.`);
+                })();
+              }}
+            />
+          </>
         )}
 
         {activeTab === 'tools' && (

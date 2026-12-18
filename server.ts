@@ -280,6 +280,38 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/dev/fetch-layout', async (req: Request, res: Response) => {
+    const schema = z.object({
+      url: z.string().url().max(500),
+      rightsConfirmed: z.boolean(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success || !parsed.data.rightsConfirmed) {
+      res.status(400).json({ error: 'Valid URL and explicit rights confirmation are required.' });
+      return;
+    }
+    const urlCheck = validateOutboundUrl(parsed.data.url);
+    if (!urlCheck.ok) {
+      res.status(400).json({ error: urlCheck.error });
+      return;
+    }
+    try {
+      const fetchRes = await fetch(parsed.data.url, {
+        headers: { 'User-Agent': 'JB-Layout-Migration/1.0' },
+      });
+      if (!fetchRes.ok) {
+        res.status(502).json({ error: `Remote server returned HTTP ${fetchRes.status}.` });
+        return;
+      }
+      const html = await fetchRes.text();
+      const { sanitizeHtmlForLayoutReference } = await import('./src/dev/projectTemplates.js');
+      const cleaned = sanitizeHtmlForLayoutReference(html, parsed.data.url);
+      res.json({ url: parsed.data.url, ...cleaned });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Layout fetch failed.' });
+    }
+  });
+
   app.post('/api/llm/transcribe', async (req: Request, res: Response) => {
     const schema = z.object({
       baseUrl: z.string().url().max(400),
