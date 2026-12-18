@@ -3,6 +3,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('jbElectron', {
     isElectron: true,
+    platform: process.platform,
+    hasNativeWindowControls: process.platform === 'win32',
     loadConfig: () => ipcRenderer.invoke('jb:config:load'),
     saveConfig: (settings) => ipcRenderer.invoke('jb:config:save', settings),
     loadMemory: () => ipcRenderer.invoke('jb:memory:load'),
@@ -20,12 +22,14 @@ contextBridge.exposeInMainWorld('jbElectron', {
     fetchLayoutReference: (url, rightsConfirmed) => ipcRenderer.invoke('jb:dev:fetch-layout', url, rightsConfirmed),
     notify: (title, body) => ipcRenderer.invoke('jb:notify', title, body),
     setMiniMode: (enabled) => ipcRenderer.invoke('jb:window:mini', enabled),
+    setMiniBounds: (expanded) => ipcRenderer.invoke('jb:window:mini-size', expanded),
     setAlwaysOnTop: (enabled) => ipcRenderer.invoke('jb:window:pin', enabled),
     setStartOnBoot: (enabled) => ipcRenderer.invoke('jb:system:autostart', enabled),
     setWindowSize: (payload) => ipcRenderer.invoke('jb:window:set-size', payload),
     setWindowOpacity: (opacity) => ipcRenderer.invoke('jb:window:opacity', opacity),
     setWindowZoom: (factor) => ipcRenderer.invoke('jb:window:zoom', factor),
     hideToTray: () => ipcRenderer.send('jb:window:hide'),
+    quitApp: () => ipcRenderer.send('jb:app:quit'),
     summonWindow: () => ipcRenderer.send('jb:window:summon'),
     minimizeWindow: () => ipcRenderer.send('jb:window:minimize'),
     toggleMaximizeWindow: () => ipcRenderer.send('jb:window:maximize'),
@@ -38,5 +42,8 @@ contextBridge.exposeInMainWorld('jbElectron', {
     },
     onMiniToggle: (cb) => {
         ipcRenderer.on('jb:window:mini-toggle', (_e, enabled) => cb(Boolean(enabled)));
+    },
+    onMaximizedChange: (cb) => {
+        ipcRenderer.on('jb:window:maximized', (_e, maximized) => cb(Boolean(maximized)));
     },
 });

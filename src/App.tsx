@@ -23,7 +23,8 @@ class JBErrorBoundary extends Component<
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-[#05080f] text-slate-100 flex items-center justify-center p-6">
+        <div className="min-h-screen bg-[#05080f] text-slate-100 flex items-center justify-center p-6 pt-14 relative">
+          <div className="jb-drag fixed top-0 inset-x-0 h-14 border-b border-rose-500/20 bg-[#05080f]" />
           <div className="max-w-md w-full rounded-xl border border-rose-500/40 bg-slate-950/90 p-6 space-y-3">
             <h1 className="text-lg font-semibold text-rose-300">JB hit a display error</h1>
             <p className="text-sm text-slate-300 break-words">{this.state.message}</p>

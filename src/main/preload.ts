@@ -10,6 +10,8 @@ const { contextBridge, ipcRenderer } = require('electron') as {
 
 contextBridge.exposeInMainWorld('jbElectron', {
   isElectron: true,
+  platform: process.platform,
+  hasNativeWindowControls: process.platform === 'win32',
   loadConfig: () => ipcRenderer.invoke('jb:config:load'),
   saveConfig: (settings: unknown) => ipcRenderer.invoke('jb:config:save', settings),
   loadMemory: () => ipcRenderer.invoke('jb:memory:load'),
@@ -29,6 +31,7 @@ contextBridge.exposeInMainWorld('jbElectron', {
     ipcRenderer.invoke('jb:dev:fetch-layout', url, rightsConfirmed),
   notify: (title: string, body: string) => ipcRenderer.invoke('jb:notify', title, body),
   setMiniMode: (enabled: boolean) => ipcRenderer.invoke('jb:window:mini', enabled),
+  setMiniBounds: (expanded: boolean) => ipcRenderer.invoke('jb:window:mini-size', expanded),
   setAlwaysOnTop: (enabled: boolean) => ipcRenderer.invoke('jb:window:pin', enabled),
   setStartOnBoot: (enabled: boolean) => ipcRenderer.invoke('jb:system:autostart', enabled),
   setWindowSize: (payload: { preset?: string; width?: number; height?: number }) =>
@@ -36,6 +39,7 @@ contextBridge.exposeInMainWorld('jbElectron', {
   setWindowOpacity: (opacity: number) => ipcRenderer.invoke('jb:window:opacity', opacity),
   setWindowZoom: (factor: number) => ipcRenderer.invoke('jb:window:zoom', factor),
   hideToTray: () => ipcRenderer.send('jb:window:hide'),
+  quitApp: () => ipcRenderer.send('jb:app:quit'),
   summonWindow: () => ipcRenderer.send('jb:window:summon'),
   minimizeWindow: () => ipcRenderer.send('jb:window:minimize'),
   toggleMaximizeWindow: () => ipcRenderer.send('jb:window:maximize'),
@@ -48,5 +52,8 @@ contextBridge.exposeInMainWorld('jbElectron', {
   },
   onMiniToggle: (cb: (enabled: boolean) => void) => {
     ipcRenderer.on('jb:window:mini-toggle', (_e: unknown, enabled: unknown) => cb(Boolean(enabled)));
+  },
+  onMaximizedChange: (cb: (maximized: boolean) => void) => {
+    ipcRenderer.on('jb:window:maximized', (_e: unknown, maximized: unknown) => cb(Boolean(maximized)));
   },
 });

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { ArcReactorOrb } from './ArcReactorOrb';
+import { WindowControls } from './WindowControls';
 
 interface BootSequenceProps {
   userName?: string;
@@ -42,6 +43,9 @@ export function BootSequence({ userName, onComplete }: BootSequenceProps) {
       transition={{ duration: 0.35 }}
       className="fixed inset-0 z-50 flex flex-col items-center justify-center jb-grid-bg px-6"
     >
+      <div className="jb-drag fixed top-0 inset-x-0 z-10 h-14 flex items-center justify-end pr-1">
+        <WindowControls onFallbackClose={onComplete} />
+      </div>
       <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-cyan-400/50 to-transparent jb-scanline" />
 
       <div className="relative flex flex-col items-center text-center max-w-md w-full">

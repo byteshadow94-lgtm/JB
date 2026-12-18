@@ -157,6 +157,7 @@ function createMainWindow(): void {
     : getPresetBounds('standard', primaryArea);
   lastNormalBounds = { ...initialBounds, maximized: Boolean(savedBounds?.maximized) };
 
+  const isWin = process.platform === 'win32';
   const startHidden = process.argv.includes('--hidden');
   mainWindow = new BrowserWindow({
     width: initialBounds.width,
@@ -166,7 +167,19 @@ function createMainWindow(): void {
     minWidth: 220,
     minHeight: 220,
     show: false,
-    frame: false,
+    title: 'JB Assistant',
+    ...(isWin
+      ? {
+          titleBarStyle: 'hidden',
+          titleBarOverlay: {
+            color: '#05080f',
+            symbolColor: '#e2e8f0',
+            height: 56,
+          },
+        }
+      : {
+          frame: false,
+        }),
     resizable: true,
     minimizable: true,
     maximizable: true,
@@ -216,12 +229,14 @@ function createMainWindow(): void {
       lastNormalBounds = { ...lastNormalBounds, maximized: true };
       scheduleSaveWindowBounds();
     }
+    mainWindow?.webContents?.send('jb:window:maximized', true);
   });
   mainWindow.on('unmaximize', () => {
     if (!isMiniMode && lastNormalBounds) {
       lastNormalBounds = { ...lastNormalBounds, maximized: false };
       scheduleSaveWindowBounds();
     }
+    mainWindow?.webContents?.send('jb:window:maximized', false);
   });
 
   mainWindow.webContents.on('did-fail-load', (_e: unknown, code: number, desc: string, url: string) => {
@@ -270,6 +285,19 @@ function createMainWindow(): void {
   });
 }
 
+function setOverlayHeight(height: number): void {
+  if (process.platform !== 'win32' || !mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.setTitleBarOverlay?.({
+      color: '#05080f',
+      symbolColor: '#e2e8f0',
+      height,
+    });
+  } catch {
+    // ignore if unsupported
+  }
+}
+
 function applyMiniMode(enabled: boolean): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (enabled && !isMiniMode) {
@@ -284,10 +312,12 @@ function applyMiniMode(enabled: boolean): void {
       mainWindow.unmaximize();
     }
     isMiniMode = true;
+    setOverlayHeight(32);
     mainWindow.setSize(220, 220, true);
     mainWindow.setAlwaysOnTop(true, 'floating');
   } else if (!enabled && isMiniMode) {
     isMiniMode = false;
+    setOverlayHeight(56);
     const savedCfg = configStore?.load?.();
     mainWindow.setAlwaysOnTop(Boolean(savedCfg?.alwaysOnTop), 'floating');
     const area = getWorkArea();
@@ -502,6 +532,15 @@ function registerIpcHandlers(): void {
     applyMiniMode(enabled);
   });
 
+  ipcMain.handle('jb:window:mini-size', (_e: unknown, expanded: boolean) => {
+    if (!mainWindow || mainWindow.isDestroyed() || !isMiniMode) return;
+    if (expanded) {
+      mainWindow.setSize(320, 390, true);
+    } else {
+      mainWindow.setSize(220, 220, true);
+    }
+  });
+
   ipcMain.handle('jb:window:pin', (_e: unknown, enabled: boolean) => {
     mainWindow?.setAlwaysOnTop(Boolean(enabled), 'floating');
   });
@@ -577,6 +616,11 @@ function registerIpcHandlers(): void {
     else mainWindow.maximize();
   });
   ipcMain.on('jb:window:hide', () => mainWindow?.hide());
+  ipcMain.on('jb:app:quit', () => {
+    persistWindowBoundsNow();
+    app.isQuitting = true;
+    app.quit();
+  });
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();

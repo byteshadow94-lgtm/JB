@@ -22,6 +22,8 @@ import { DEFAULT_PLUGINS } from '../agent/pluginLoader';
 
 export interface ElectronBridge {
   isElectron: boolean;
+  platform?: string;
+  hasNativeWindowControls?: boolean;
   loadConfig: () => Promise<JBSettings | null>;
   saveConfig: (settings: JBSettings) => Promise<{ encrypted: boolean }>;
   loadMemory: () => Promise<{
@@ -52,12 +54,14 @@ export interface ElectronBridge {
   ) => Promise<{ url: string; title: string; cleanedHtml: string; removedCount: number }>;
   notify?: (title: string, body: string) => Promise<void>;
   setMiniMode: (enabled: boolean) => Promise<void>;
+  setMiniBounds?: (expanded: boolean) => Promise<void>;
   setAlwaysOnTop: (enabled: boolean) => Promise<void>;
   setStartOnBoot: (enabled: boolean) => Promise<void>;
   setWindowSize?: (payload: { preset?: string; width?: number; height?: number }) => Promise<void>;
   setWindowOpacity?: (opacity: number) => Promise<void>;
   setWindowZoom?: (factor: number) => Promise<void>;
   hideToTray?: () => void;
+  quitApp?: () => void;
   summonWindow?: () => void;
   minimizeWindow: () => void;
   toggleMaximizeWindow: () => void;
@@ -65,6 +69,7 @@ export interface ElectronBridge {
   onEmergencyStop: (cb: () => void) => void;
   onSummon: (cb: () => void) => void;
   onMiniToggle?: (cb: (enabled: boolean) => void) => void;
+  onMaximizedChange?: (cb: (maximized: boolean) => void) => void;
 }
 
 declare global {
@@ -153,6 +158,7 @@ export const DEFAULT_SETTINGS: JBSettings = {
   uiScale: 1,
   windowOpacity: 1,
   windowPreset: 'standard',
+  floatingButtonEnabled: true,
   setupCompleted: false,
 };
 

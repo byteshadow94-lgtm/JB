@@ -8,7 +8,6 @@ import {
   Mic,
   MicOff,
   Minimize2,
-  Minus,
   OctagonX,
   Send,
   Volume2,
@@ -44,6 +43,7 @@ import { ArcReactorOrb } from './components/ArcReactorOrb';
 import { BootSequence } from './components/BootSequence';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { DevStudioPanel } from './components/DevStudioPanel';
+import { FloatingAssistantButton } from './components/FloatingAssistantButton';
 import {
   MemoryPanel,
   PluginsPanel,
@@ -57,6 +57,7 @@ import { MacroPanel } from './components/MacroPanel';
 import { SafetyModal } from './components/SafetyModal';
 import { SecOpsPanel } from './components/SecOpsPanel';
 import { SetupScreen } from './components/SetupScreen';
+import { WindowControls } from './components/WindowControls';
 import { annotateScreenshotWithMarks } from './somAnnotator';
 import { soundFx } from './soundFx';
 import {
@@ -100,6 +101,7 @@ const ORB_STATE_LABELS: Record<OrbState, string> = {
 
 export default function JBApp() {
   const inElectron = isElectronRuntime();
+  const hasNativeControls = Boolean(inElectron && window.jbElectron?.hasNativeWindowControls);
   const [hydrated, setHydrated] = useState(false);
   const [settings, setSettings] = useState<JBSettings>(DEFAULT_SETTINGS);
   const [showBoot, setShowBoot] = useState(false);
@@ -134,6 +136,9 @@ export default function JBApp() {
   const [isRunning, setIsRunning] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [activeSpeechText, setActiveSpeechText] = useState('');
+  const [lastReplyText, setLastReplyText] = useState('');
+  const [miniTranscriptOpen, setMiniTranscriptOpen] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
   const [alertBanner, setAlertBanner] = useState<string | null>(null);
 
@@ -371,9 +376,19 @@ export default function JBApp() {
             setAlertBanner(`${item.kind.toUpperCase()}: ${item.title}`);
             void window.jbElectron?.notify?.(`JB ${item.kind}`, item.title);
             if (settings.autoSpeak) {
-              speakText(`${item.kind} due: ${item.title}`, {
+              const dueText = `${item.kind} due: ${item.title}`;
+              setLastReplyText(dueText);
+              speakText(dueText, {
                 voiceName: settings.voiceName,
                 rate: settings.voiceRate,
+                onStart: () => {
+                  setActiveSpeechText(dueText);
+                  setOrbState('speaking');
+                },
+                onEnd: () => {
+                  setActiveSpeechText('');
+                  setOrbState((prev) => (prev === 'speaking' ? 'idle' : prev));
+                },
               });
             }
           }
@@ -457,11 +472,18 @@ export default function JBApp() {
     }
     setPendingConfirm(null);
     cancelSpeech();
+    setActiveSpeechText('');
     setIsRunning(false);
     setOrbState('stopped');
     setStatusCaption('Agent halted by emergency stop.');
     soundFx.stop(settings.soundEnabled);
   }, [settings.soundEnabled]);
+
+  const stopSpeaking = useCallback(() => {
+    cancelSpeech();
+    setActiveSpeechText('');
+    setOrbState((prev) => (prev === 'speaking' ? 'idle' : prev));
+  }, []);
 
   // Global hotkeys: Ctrl+Shift+Esc emergency stop, Ctrl+K command palette, plus Electron IPC listeners
   useEffect(() => {
@@ -672,12 +694,19 @@ export default function JBApp() {
                 persistConversations(next);
                 return next;
               });
+              setLastReplyText(event.content);
               if (settings.autoSpeak) {
                 speakText(event.content, {
                   voiceName: settings.voiceName,
                   rate: settings.voiceRate,
-                  onStart: () => setOrbState('speaking'),
-                  onEnd: () => setOrbState('idle'),
+                  onStart: () => {
+                    setActiveSpeechText(event.content);
+                    setOrbState('speaking');
+                  },
+                  onEnd: () => {
+                    setActiveSpeechText('');
+                    setOrbState((prev) => (prev === 'speaking' ? 'idle' : prev));
+                  },
                 });
               }
             } else if (event.type === 'done') {
@@ -960,12 +989,22 @@ export default function JBApp() {
   const toggleMiniMode = () => {
     const next = !miniMode;
     setMiniMode(next);
+    if (!next) setMiniTranscriptOpen(false);
     void window.jbElectron?.setMiniMode(next);
+  };
+
+  const toggleMiniTranscript = () => {
+    const next = !miniTranscriptOpen;
+    setMiniTranscriptOpen(next);
+    void window.jbElectron?.setMiniBounds?.(next);
   };
 
   if (!hydrated) {
     return (
-      <div className="min-h-screen jb-grid-bg flex items-center justify-center">
+      <div className="min-h-screen jb-grid-bg flex flex-col items-center justify-center pt-14 relative">
+        <div className="jb-drag fixed top-0 inset-x-0 h-14 flex items-center justify-end pr-1">
+          <WindowControls />
+        </div>
         <ArcReactorOrb state="booting" size={160} />
       </div>
     );
@@ -991,43 +1030,97 @@ export default function JBApp() {
     );
   }
 
-  // Mini Floating Orb Mode
+  // Mini Floating Orb Mode (acts as real always-on-top floating button on Windows!)
   if (miniMode) {
+    const isSpeakingNow = orbState === 'speaking' || Boolean(activeSpeechText);
+    const miniText = isListening
+      ? inputText || 'Listening… speak now (tap orb again to stop).'
+      : activeSpeechText || lastReplyText || 'No reply yet. Tap the orb to talk directly to JB.';
+
     return (
-      <div className="jb-drag min-h-screen jb-grid-bg flex flex-col items-center justify-center p-4 select-none">
-        <div className="jb-no-drag relative flex flex-col items-center">
+      <div className="jb-drag min-h-screen jb-grid-bg flex flex-col items-center justify-center px-3 pt-9 pb-3 select-none relative">
+        <div className="jb-drag fixed top-0 inset-x-0 h-8 flex items-center justify-between pl-3 pr-0.5">
+          <span
+            className="text-[10px] font-semibold tracking-[0.2em] text-cyan-200/80"
+            style={{ fontFamily: 'Orbitron, sans-serif' }}
+          >
+            JB
+          </span>
+          <WindowControls compact onFallbackClose={toggleMiniMode} />
+        </div>
+        <div className="jb-no-drag relative flex flex-col items-center w-full max-w-[296px]">
           <ArcReactorOrb
             state={orbState}
             audioLevel={audioLevel}
-            size={140}
-            onClick={() => void toggleListening()}
-            title="Click to talk to JB"
+            size={miniTranscriptOpen ? 86 : 112}
+            onClick={() => {
+              if (isSpeakingNow && !isListening) {
+                toggleMiniTranscript();
+              } else {
+                void toggleListening();
+              }
+            }}
+            title={
+              isSpeakingNow && !isListening
+                ? 'Click to show/hide what JB is saying'
+                : isListening
+                ? 'Tap to stop listening'
+                : 'Tap to talk directly to JB (no wake word)'
+            }
           />
-          <p className="mt-1.5 text-xs text-cyan-200 tracking-wider">{ORB_STATE_LABELS[orbState]}</p>
-          <div className="mt-2.5 flex items-center gap-1.5">
+          <p className="mt-1 text-[11px] text-cyan-200 tracking-wider">{ORB_STATE_LABELS[orbState]}</p>
+
+          {miniTranscriptOpen && (
+            <div className="mt-2 w-full jb-panel-strong rounded-lg p-2.5 space-y-2 text-left">
+              <p className="text-[11px] leading-relaxed text-slate-100 max-h-28 overflow-y-auto jb-scroll whitespace-pre-wrap break-words">
+                {miniText}
+              </p>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void toggleListening()}
+                  className={`px-2 py-0.5 text-[10px] rounded border cursor-pointer ${
+                    isListening
+                      ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
+                      : 'border-cyan-400/40 bg-slate-950/60 text-cyan-100'
+                  }`}
+                >
+                  {isListening ? 'Stop Mic' : 'Talk'}
+                </button>
+                {isSpeakingNow && (
+                  <button
+                    type="button"
+                    onClick={stopSpeaking}
+                    className="px-2 py-0.5 text-[10px] rounded border border-amber-400/45 bg-amber-500/15 text-amber-100 cursor-pointer"
+                  >
+                    Mute
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
             <button
               type="button"
               onClick={toggleMiniMode}
-              className="px-2.5 py-1 text-xs rounded-lg jb-panel text-slate-200 hover:border-cyan-400/50 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1 text-[11px] rounded-lg jb-panel text-slate-200 hover:border-cyan-400/50 flex items-center gap-1 cursor-pointer"
             >
               <Maximize2 className="w-3 h-3" />
               Expand
             </button>
-            {inElectron && (
-              <button
-                type="button"
-                onClick={() => window.jbElectron?.minimizeWindow()}
-                aria-label="Minimize to taskbar"
-                className="p-1.5 rounded-lg jb-panel text-slate-300 hover:text-cyan-200 cursor-pointer"
-              >
-                <Minus className="w-3 h-3" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={toggleMiniTranscript}
+              className="px-2.5 py-1 text-[11px] rounded-lg jb-panel text-cyan-200 hover:border-cyan-400/50 cursor-pointer"
+            >
+              {miniTranscriptOpen ? 'Hide Text' : 'Text'}
+            </button>
             {isRunning && (
               <button
                 type="button"
                 onClick={emergencyStop}
-                className="px-2.5 py-1 text-xs rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 cursor-pointer"
+                className="px-2.5 py-1 text-[11px] rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 cursor-pointer"
               >
                 Stop
               </button>
@@ -1095,6 +1188,19 @@ export default function JBApp() {
       group: 'Action',
       run: () => toggleMiniMode(),
     },
+    {
+      id: 'cmd_fab_toggle',
+      label:
+        settings.floatingButtonEnabled === false
+          ? 'Show Floating Quick Button'
+          : 'Hide Floating Quick Button',
+      hint: 'Toggle draggable direct-talk and live-caption orb button',
+      group: 'Action',
+      run: () =>
+        updateSettings({
+          floatingButtonEnabled: settings.floatingButtonEnabled === false,
+        }),
+    },
     ...(inElectron
       ? [
           {
@@ -1132,6 +1238,13 @@ export default function JBApp() {
             group: 'Action' as const,
             run: () => window.jbElectron?.closeWindow(),
           },
+          {
+            id: 'cmd_win_quit',
+            label: 'Window: Quit JB Completely',
+            hint: 'Exit JB and stop background listening',
+            group: 'Action' as const,
+            run: () => window.jbElectron?.quitApp?.(),
+          },
         ]
       : []),
     {
@@ -1162,11 +1275,18 @@ export default function JBApp() {
                 const msg = settings.userName
                   ? `JB online. Good to see you, ${settings.userName}.`
                   : 'JB online. Good to see you.';
+                setLastReplyText(msg);
                 speakText(msg, {
                   voiceName: settings.voiceName,
                   rate: settings.voiceRate,
-                  onStart: () => setOrbState('speaking'),
-                  onEnd: () => setOrbState('idle'),
+                  onStart: () => {
+                    setActiveSpeechText(msg);
+                    setOrbState('speaking');
+                  },
+                  onEnd: () => {
+                    setActiveSpeechText('');
+                    setOrbState((prev) => (prev === 'speaking' ? 'idle' : prev));
+                  },
                 });
               }
             }}
@@ -1200,8 +1320,12 @@ export default function JBApp() {
         />
       )}
 
-      {/* Top Bar Contract: [Brand] — [Nav links] — [Primary action] */}
-      <header className="jb-drag sticky top-0 z-30 h-14 px-4 md:px-7 flex items-center justify-between gap-3 md:gap-6 border-b border-cyan-400/15 bg-[#05080f]/82 backdrop-blur-md">
+      {/* Top Bar Contract: [Brand] — [Nav links] — [Primary action + Window controls] */}
+      <header
+        className={`jb-drag sticky top-0 z-30 h-14 pl-4 md:pl-7 flex items-center justify-between gap-3 md:gap-6 border-b border-cyan-400/15 bg-[#05080f]/82 backdrop-blur-md ${
+          hasNativeControls ? 'pr-[144px]' : 'pr-1 md:pr-2'
+        }`}
+      >
         <button
           type="button"
           onClick={() => setActiveTab('console')}
@@ -1250,35 +1374,12 @@ export default function JBApp() {
             </button>
           )}
 
-          {inElectron && (
-            <div className="flex items-center gap-0.5 sm:gap-1 ml-1 pl-2 border-l border-slate-800">
-              <button
-                type="button"
-                onClick={() => window.jbElectron?.minimizeWindow()}
-                title="Minimize to taskbar"
-                aria-label="Minimize window"
-                className="p-1.5 text-slate-400 hover:text-slate-100 cursor-pointer"
-              >
-                <Minus className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => window.jbElectron?.toggleMaximizeWindow()}
-                title="Maximize or restore window"
-                aria-label="Maximize window"
-                className="p-1.5 text-slate-400 hover:text-slate-100 cursor-pointer"
-              >
-                <Maximize2 className="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                onClick={() => window.jbElectron?.closeWindow()}
-                title="Hide to system tray"
-                aria-label="Hide window to tray"
-                className="p-1.5 text-slate-400 hover:text-rose-400 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+          {!hasNativeControls && (
+            <div className="ml-1 pl-1 border-l border-slate-800/90">
+              <WindowControls
+                onFallbackMinimize={toggleMiniMode}
+                onFallbackClose={() => setActiveTab('console')}
+              />
             </div>
           )}
         </div>
@@ -1870,9 +1971,32 @@ export default function JBApp() {
             onToggleMini={toggleMiniMode}
             onMinimizeWindow={() => window.jbElectron?.minimizeWindow()}
             onHideToTray={() => window.jbElectron?.closeWindow()}
+            onQuitApp={() => window.jbElectron?.quitApp?.()}
           />
         )}
       </main>
+      {settings.floatingButtonEnabled !== false && (
+        <FloatingAssistantButton
+          orbState={orbState}
+          isListening={isListening}
+          isRunning={isRunning}
+          activeSpeechText={activeSpeechText}
+          lastReplyText={
+            lastReplyText ||
+            [...messages].reverse().find((m) => m.role === 'assistant')?.content ||
+            ''
+          }
+          liveUserTranscript={inputText}
+          onToggleListening={() => void toggleListening()}
+          onStopSpeaking={stopSpeaking}
+          onEmergencyStop={emergencyStop}
+          onSendPrompt={(text) => void handleSend(text)}
+          onCaptureScreen={() => void handleManualScreenshot()}
+          onEnterMiniMode={toggleMiniMode}
+          onNavigate={(tab) => setActiveTab(tab)}
+          onHideButton={() => updateSettings({ floatingButtonEnabled: false })}
+        />
+      )}
       {inElectron && (
         <div
           className="jb-resize-grip fixed bottom-1 right-1 pointer-events-none z-40"

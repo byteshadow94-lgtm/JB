@@ -3,6 +3,7 @@ import { CheckCircle2, Eye, EyeOff, Loader2, ShieldCheck, AlertTriangle } from '
 import type { ConnectionTestResult, ProviderConfig, ProviderPresetId } from '../../agent/types';
 import { PROVIDER_PRESETS, isElectronRuntime } from '../storage';
 import { ArcReactorOrb } from './ArcReactorOrb';
+import { WindowControls } from './WindowControls';
 
 interface SetupScreenProps {
   initialProvider: ProviderConfig;
@@ -95,14 +96,32 @@ export function SetupScreen({
 
   const presetKeys = Object.keys(PROVIDER_PRESETS) as ProviderPresetId[];
 
+  const hasNativeControls = Boolean(inElectron && window.jbElectron?.hasNativeWindowControls);
+
   return (
     <div
       className={
         mode === 'first-run'
-          ? 'min-h-screen w-full jb-grid-bg flex items-center justify-center p-4 md:p-8'
+          ? 'min-h-screen w-full jb-grid-bg flex flex-col pt-14'
           : 'w-full'
       }
     >
+      {mode === 'first-run' && (
+        <header
+          className={`jb-drag fixed top-0 inset-x-0 z-30 h-14 px-5 flex items-center justify-between border-b border-cyan-400/15 bg-[#05080f]/88 backdrop-blur-md ${
+            hasNativeControls ? 'pr-[144px]' : 'pr-1'
+          }`}
+        >
+          <span
+            className="text-sm font-semibold tracking-[0.22em] text-cyan-200 select-none"
+            style={{ fontFamily: 'Orbitron, sans-serif' }}
+          >
+            JB
+          </span>
+          <WindowControls onFallbackClose={onSkipToHud} />
+        </header>
+      )}
+      <div className={mode === 'first-run' ? 'flex-1 flex items-center justify-center p-4 md:p-8' : 'w-full'}>
       <div
         className={
           mode === 'first-run'
@@ -344,6 +363,7 @@ export function SetupScreen({
             )}
           </div>
         </form>
+      </div>
       </div>
     </div>
   );

@@ -38,6 +38,7 @@ export interface JBSettings {
   uiScale?: number;
   windowOpacity?: number;
   windowPreset?: WindowSizePreset;
+  floatingButtonEnabled?: boolean;
   setupCompleted: boolean;
 }
 

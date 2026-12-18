@@ -423,6 +423,7 @@ export function SettingsPanel({
   onToggleMini,
   onMinimizeWindow,
   onHideToTray,
+  onQuitApp,
 }: {
   settings: JBSettings;
   voices: SpeechSynthesisVoice[];
@@ -433,6 +434,7 @@ export function SettingsPanel({
   onToggleMini?: () => void;
   onMinimizeWindow?: () => void;
   onHideToTray?: () => void;
+  onQuitApp?: () => void;
 }) {
   const uiScalePct = Math.round((settings.uiScale ?? 1) * 100);
   const opacityPct = Math.round((settings.windowOpacity ?? 1) * 100);
@@ -455,7 +457,7 @@ export function SettingsPanel({
         <div>
           <h2 className="text-xl font-semibold text-slate-100">Window & Display Size</h2>
           <p className="text-xs text-slate-400 mt-1">
-            Drag any window edge or corner to resize freely. JB remembers your preferred size and position.
+            Use the top-right – / □ / ✕ buttons on every screen or drag any edge/corner to resize freely. Hover □ on Windows 11 for Snap Layouts.
           </p>
         </div>
 
@@ -544,8 +546,25 @@ export function SettingsPanel({
             >
               Hide to system tray
             </button>
+            <button
+              type="button"
+              onClick={() => onQuitApp?.()}
+              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-rose-500/40 bg-rose-950/30 text-rose-200 hover:bg-rose-900/40 cursor-pointer"
+            >
+              Quit JB completely
+            </button>
           </div>
         )}
+
+        <label className="flex items-center gap-3 pt-1 text-sm text-slate-200 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={settings.floatingButtonEnabled !== false}
+            onChange={(e) => onUpdateSettings({ floatingButtonEnabled: e.target.checked })}
+            className="w-4 h-4 accent-cyan-400"
+          />
+          Show floating quick-action button (direct talk & live reply text)
+        </label>
       </div>
 
       <div className="jb-panel rounded-xl p-6 space-y-5">
