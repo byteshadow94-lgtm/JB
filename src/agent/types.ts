@@ -17,6 +17,8 @@ export interface ProviderConfig {
   supportsVision: boolean;
 }
 
+export type WindowSizePreset = 'compact' | 'standard' | 'large' | 'maximized';
+
 export interface JBSettings {
   provider: ProviderConfig;
   safetyMode: 'ask_every' | 'smart_confirm' | 'autonomous';
@@ -33,6 +35,9 @@ export interface JBSettings {
   userName: string;
   weatherCity: string;
   maxAgentSteps: number;
+  uiScale?: number;
+  windowOpacity?: number;
+  windowPreset?: WindowSizePreset;
   setupCompleted: boolean;
 }
 

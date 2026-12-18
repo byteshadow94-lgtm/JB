@@ -31,6 +31,11 @@ contextBridge.exposeInMainWorld('jbElectron', {
   setMiniMode: (enabled: boolean) => ipcRenderer.invoke('jb:window:mini', enabled),
   setAlwaysOnTop: (enabled: boolean) => ipcRenderer.invoke('jb:window:pin', enabled),
   setStartOnBoot: (enabled: boolean) => ipcRenderer.invoke('jb:system:autostart', enabled),
+  setWindowSize: (payload: { preset?: string; width?: number; height?: number }) =>
+    ipcRenderer.invoke('jb:window:set-size', payload),
+  setWindowOpacity: (opacity: number) => ipcRenderer.invoke('jb:window:opacity', opacity),
+  setWindowZoom: (factor: number) => ipcRenderer.invoke('jb:window:zoom', factor),
+  hideToTray: () => ipcRenderer.send('jb:window:hide'),
   summonWindow: () => ipcRenderer.send('jb:window:summon'),
   minimizeWindow: () => ipcRenderer.send('jb:window:minimize'),
   toggleMaximizeWindow: () => ipcRenderer.send('jb:window:maximize'),

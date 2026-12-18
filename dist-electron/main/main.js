@@ -49,6 +49,94 @@ let tray = null;
 let configStore;
 let memoryStore;
 let isMiniMode = false;
+let windowStatePath = '';
+let lastNormalBounds = null;
+let saveBoundsTimer = null;
+function loadSavedWindowBounds() {
+    try {
+        if (!windowStatePath || !fs.existsSync(windowStatePath))
+            return null;
+        const raw = JSON.parse(fs.readFileSync(windowStatePath, 'utf-8'));
+        if (typeof raw.width !== 'number' || typeof raw.height !== 'number')
+            return null;
+        return {
+            width: raw.width,
+            height: raw.height,
+            x: typeof raw.x === 'number' ? raw.x : undefined,
+            y: typeof raw.y === 'number' ? raw.y : undefined,
+            maximized: Boolean(raw.maximized),
+        };
+    }
+    catch {
+        return null;
+    }
+}
+function persistWindowBoundsNow() {
+    if (!mainWindow || mainWindow.isDestroyed() || isMiniMode || !windowStatePath)
+        return;
+    try {
+        const maximized = Boolean(mainWindow.isMaximized());
+        if (maximized && lastNormalBounds) {
+            fs.writeFileSync(windowStatePath, JSON.stringify({ ...lastNormalBounds, maximized: true }, null, 2), 'utf-8');
+            return;
+        }
+        if (!mainWindow.isMinimized()) {
+            const b = mainWindow.getBounds();
+            if (b.width >= 360 && b.height >= 260) {
+                lastNormalBounds = { width: b.width, height: b.height, x: b.x, y: b.y, maximized: false };
+                fs.writeFileSync(windowStatePath, JSON.stringify(lastNormalBounds, null, 2), 'utf-8');
+            }
+        }
+    }
+    catch {
+        // ignore write failures
+    }
+}
+function scheduleSaveWindowBounds() {
+    if (isMiniMode)
+        return;
+    if (saveBoundsTimer)
+        clearTimeout(saveBoundsTimer);
+    saveBoundsTimer = setTimeout(() => {
+        saveBoundsTimer = null;
+        persistWindowBoundsNow();
+    }, 350);
+}
+function getWorkArea() {
+    try {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            const display = screen.getDisplayMatching(mainWindow.getBounds());
+            if (display?.workArea)
+                return display.workArea;
+        }
+    }
+    catch {
+        // fallback to primary
+    }
+    return screen.getPrimaryDisplay().workArea;
+}
+function clampWindowBounds(bounds, area) {
+    const w = Math.max(360, Math.min(Math.round(bounds.width), area.width));
+    const h = Math.max(260, Math.min(Math.round(bounds.height), area.height));
+    let x = typeof bounds.x === 'number' ? Math.round(bounds.x) : Math.round(area.x + (area.width - w) / 2);
+    let y = typeof bounds.y === 'number' ? Math.round(bounds.y) : Math.round(area.y + (area.height - h) / 2);
+    if (x < area.x - w + 120 || x > area.x + area.width - 120) {
+        x = Math.round(area.x + (area.width - w) / 2);
+    }
+    if (y < area.y || y > area.y + area.height - 80) {
+        y = Math.round(area.y + (area.height - h) / 2);
+    }
+    return { width: w, height: h, x, y };
+}
+function getPresetBounds(preset, area) {
+    if (preset === 'compact') {
+        return clampWindowBounds({ width: Math.min(980, area.width - 40), height: Math.min(640, area.height - 40) }, area);
+    }
+    if (preset === 'large') {
+        return clampWindowBounds({ width: area.width - 24, height: area.height - 24 }, area);
+    }
+    return clampWindowBounds({ width: Math.min(1380, area.width - 80), height: Math.min(860, area.height - 60) }, area);
+}
 function mapWeatherCode(code) {
     if (code === 0)
         return 'Clear';
@@ -71,15 +159,26 @@ function mapWeatherCode(code) {
     return 'Fair';
 }
 function createMainWindow() {
-    const { width, height } = screen.getPrimaryDisplay().workAreaSize;
+    const primaryArea = screen.getPrimaryDisplay().workArea;
+    const savedBounds = loadSavedWindowBounds();
+    const initialBounds = savedBounds
+        ? clampWindowBounds(savedBounds, primaryArea)
+        : getPresetBounds('standard', primaryArea);
+    lastNormalBounds = { ...initialBounds, maximized: Boolean(savedBounds?.maximized) };
     const startHidden = process.argv.includes('--hidden');
     mainWindow = new BrowserWindow({
-        width: Math.min(1380, width - 80),
-        height: Math.min(860, height - 60),
+        width: initialBounds.width,
+        height: initialBounds.height,
+        x: initialBounds.x,
+        y: initialBounds.y,
         minWidth: 220,
         minHeight: 220,
         show: false,
         frame: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        thickFrame: true,
         transparent: false,
         hasShadow: true,
         alwaysOnTop: false,
@@ -92,10 +191,41 @@ function createMainWindow() {
             backgroundThrottling: false,
         },
     });
+    if (savedBounds?.maximized) {
+        mainWindow.maximize();
+    }
     mainWindow.once('ready-to-show', () => {
+        const savedCfg = configStore?.load?.();
+        if (savedCfg) {
+            if (typeof savedCfg.windowOpacity === 'number') {
+                const op = Math.max(0.65, Math.min(1, savedCfg.windowOpacity));
+                mainWindow?.setOpacity(op);
+            }
+            if (typeof savedCfg.uiScale === 'number') {
+                const zoom = Math.max(0.8, Math.min(1.25, savedCfg.uiScale));
+                mainWindow?.webContents?.setZoomFactor?.(zoom);
+            }
+            if (savedCfg.alwaysOnTop) {
+                mainWindow?.setAlwaysOnTop(true, 'floating');
+            }
+        }
         if (!startHidden && mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.show();
             mainWindow.focus();
+        }
+    });
+    mainWindow.on('resize', scheduleSaveWindowBounds);
+    mainWindow.on('move', scheduleSaveWindowBounds);
+    mainWindow.on('maximize', () => {
+        if (!isMiniMode && lastNormalBounds) {
+            lastNormalBounds = { ...lastNormalBounds, maximized: true };
+            scheduleSaveWindowBounds();
+        }
+    });
+    mainWindow.on('unmaximize', () => {
+        if (!isMiniMode && lastNormalBounds) {
+            lastNormalBounds = { ...lastNormalBounds, maximized: false };
+            scheduleSaveWindowBounds();
         }
     });
     mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
@@ -136,6 +266,7 @@ function createMainWindow() {
         }, 1800);
     }
     mainWindow.on('close', (event) => {
+        persistWindowBoundsNow();
         if (!app.isQuitting) {
             event.preventDefault();
             mainWindow.hide();
@@ -143,16 +274,37 @@ function createMainWindow() {
     });
 }
 function applyMiniMode(enabled) {
-    if (!mainWindow)
+    if (!mainWindow || mainWindow.isDestroyed())
         return;
-    isMiniMode = enabled;
-    if (enabled) {
+    if (enabled && !isMiniMode) {
+        // Capture normal window bounds before shrinking to Mini Orb
+        if (!mainWindow.isMaximized() && !mainWindow.isMinimized()) {
+            const b = mainWindow.getBounds();
+            if (b.width >= 360 && b.height >= 260) {
+                lastNormalBounds = { width: b.width, height: b.height, x: b.x, y: b.y, maximized: false };
+            }
+        }
+        else if (mainWindow.isMaximized()) {
+            if (lastNormalBounds)
+                lastNormalBounds = { ...lastNormalBounds, maximized: true };
+            mainWindow.unmaximize();
+        }
+        isMiniMode = true;
         mainWindow.setSize(220, 220, true);
         mainWindow.setAlwaysOnTop(true, 'floating');
     }
-    else {
-        const { width, height } = screen.getPrimaryDisplay().workAreaSize;
-        mainWindow.setSize(Math.min(1380, width - 80), Math.min(860, height - 60), true);
+    else if (!enabled && isMiniMode) {
+        isMiniMode = false;
+        const savedCfg = configStore?.load?.();
+        mainWindow.setAlwaysOnTop(Boolean(savedCfg?.alwaysOnTop), 'floating');
+        const area = getWorkArea();
+        const restore = lastNormalBounds
+            ? clampWindowBounds(lastNormalBounds, area)
+            : getPresetBounds('standard', area);
+        mainWindow.setBounds(restore, true);
+        if (lastNormalBounds?.maximized) {
+            mainWindow.maximize();
+        }
     }
 }
 function registerHotkeys(settings) {
@@ -316,6 +468,39 @@ function registerIpcHandlers() {
     ipcMain.handle('jb:window:pin', (_e, enabled) => {
         mainWindow?.setAlwaysOnTop(Boolean(enabled), 'floating');
     });
+    ipcMain.handle('jb:window:set-size', (_e, payload) => {
+        if (!mainWindow || mainWindow.isDestroyed())
+            return;
+        if (isMiniMode)
+            applyMiniMode(false);
+        if (mainWindow.isMinimized())
+            mainWindow.restore();
+        const area = getWorkArea();
+        if (payload?.preset === 'maximized') {
+            mainWindow.maximize();
+            return;
+        }
+        if (mainWindow.isMaximized())
+            mainWindow.unmaximize();
+        const target = typeof payload?.width === 'number' && typeof payload?.height === 'number'
+            ? clampWindowBounds({ width: payload.width, height: payload.height }, area)
+            : getPresetBounds(payload?.preset || 'standard', area);
+        mainWindow.setBounds(target, true);
+        lastNormalBounds = { ...target, maximized: false };
+        scheduleSaveWindowBounds();
+    });
+    ipcMain.handle('jb:window:opacity', (_e, opacity) => {
+        if (!mainWindow || mainWindow.isDestroyed())
+            return;
+        const clamped = Math.max(0.65, Math.min(1, Number(opacity) || 1));
+        mainWindow.setOpacity(clamped);
+    });
+    ipcMain.handle('jb:window:zoom', (_e, factor) => {
+        if (!mainWindow || mainWindow.isDestroyed())
+            return;
+        const clamped = Math.max(0.8, Math.min(1.25, Number(factor) || 1));
+        mainWindow.webContents?.setZoomFactor?.(clamped);
+    });
     ipcMain.handle('jb:dev:fetch-layout', async (_e, rawUrl, rightsConfirmed) => {
         if (!rightsConfirmed) {
             throw new Error('Explicit rights confirmation is required before importing a layout.');
@@ -375,6 +560,7 @@ app.whenReady().then(() => {
     if (!gotSingleInstanceLock)
         return;
     const userDataDir = app.getPath('userData');
+    windowStatePath = path.join(userDataDir, 'jb-window.json');
     configStore = new configStore_1.ConfigStore(userDataDir, safeStorage);
     memoryStore = new memoryStore_1.MemoryStore(userDataDir);
     // Allow microphone capture automatically for background "Hey JB" wake word listening

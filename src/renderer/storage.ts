@@ -54,6 +54,10 @@ export interface ElectronBridge {
   setMiniMode: (enabled: boolean) => Promise<void>;
   setAlwaysOnTop: (enabled: boolean) => Promise<void>;
   setStartOnBoot: (enabled: boolean) => Promise<void>;
+  setWindowSize?: (payload: { preset?: string; width?: number; height?: number }) => Promise<void>;
+  setWindowOpacity?: (opacity: number) => Promise<void>;
+  setWindowZoom?: (factor: number) => Promise<void>;
+  hideToTray?: () => void;
   summonWindow?: () => void;
   minimizeWindow: () => void;
   toggleMaximizeWindow: () => void;
@@ -146,6 +150,9 @@ export const DEFAULT_SETTINGS: JBSettings = {
   userName: '',
   weatherCity: 'London',
   maxAgentSteps: 8,
+  uiScale: 1,
+  windowOpacity: 1,
+  windowPreset: 'standard',
   setupCompleted: false,
 };
 

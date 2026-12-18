@@ -418,12 +418,26 @@ export function SettingsPanel({
   voices,
   onUpdateSettings,
   onSaveProvider,
+  inElectron = false,
+  onWindowPreset,
+  onToggleMini,
+  onMinimizeWindow,
+  onHideToTray,
 }: {
   settings: JBSettings;
   voices: SpeechSynthesisVoice[];
   onUpdateSettings: (patch: Partial<JBSettings>) => void;
   onSaveProvider: (provider: ProviderConfig, userName: string, weatherCity: string) => Promise<void>;
+  inElectron?: boolean;
+  onWindowPreset?: (preset: 'compact' | 'standard' | 'large' | 'maximized') => void;
+  onToggleMini?: () => void;
+  onMinimizeWindow?: () => void;
+  onHideToTray?: () => void;
 }) {
+  const uiScalePct = Math.round((settings.uiScale ?? 1) * 100);
+  const opacityPct = Math.round((settings.windowOpacity ?? 1) * 100);
+  const currentPreset = settings.windowPreset ?? 'standard';
+
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div className="jb-panel rounded-xl p-6 space-y-5">
@@ -435,6 +449,103 @@ export function SettingsPanel({
           initialWeatherCity={settings.weatherCity}
           onSave={onSaveProvider}
         />
+      </div>
+
+      <div className="jb-panel rounded-xl p-6 space-y-5">
+        <div>
+          <h2 className="text-xl font-semibold text-slate-100">Window & Display Size</h2>
+          <p className="text-xs text-slate-400 mt-1">
+            Drag any window edge or corner to resize freely. JB remembers your preferred size and position.
+          </p>
+        </div>
+
+        <div className="space-y-2">
+          <span className="block text-xs font-medium text-slate-400">Window size preset</span>
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                ['compact', 'Compact'],
+                ['standard', 'Standard'],
+                ['large', 'Large'],
+                ['maximized', 'Maximize'],
+              ] as const
+            ).map(([preset, label]) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => onWindowPreset?.(preset)}
+                className={`px-3.5 py-2 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap ${
+                  currentPreset === preset
+                    ? 'bg-cyan-500/20 text-cyan-100 border-cyan-400/50'
+                    : 'bg-slate-950/60 text-slate-300 border-slate-700 hover:border-cyan-400/35'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+            {onToggleMini && (
+              <button
+                type="button"
+                onClick={onToggleMini}
+                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-cyan-400/35 bg-slate-950/60 text-cyan-200 hover:bg-cyan-500/15 cursor-pointer whitespace-nowrap"
+              >
+                Mini Orb
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          <label className="block">
+            <span className="block text-xs font-medium text-slate-400 mb-1.5">
+              Interface scale ({uiScalePct}%)
+            </span>
+            <input
+              type="range"
+              min="80"
+              max="125"
+              step="5"
+              value={uiScalePct}
+              onChange={(e) => onUpdateSettings({ uiScale: Number(e.target.value) / 100 })}
+              className="w-full accent-cyan-400"
+            />
+          </label>
+
+          <label className="block">
+            <span className="block text-xs font-medium text-slate-400 mb-1.5">
+              Window opacity ({opacityPct}%{inElectron ? '' : ' · desktop app'})
+            </span>
+            <input
+              type="range"
+              min="65"
+              max="100"
+              step="5"
+              disabled={!inElectron}
+              value={opacityPct}
+              onChange={(e) => onUpdateSettings({ windowOpacity: Number(e.target.value) / 100 })}
+              className="w-full accent-cyan-400 disabled:opacity-40"
+            />
+          </label>
+        </div>
+
+        {inElectron && (
+          <div className="flex flex-wrap gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => onMinimizeWindow?.()}
+              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-950/60 text-slate-200 hover:border-cyan-400/35 cursor-pointer"
+            >
+              Minimize to taskbar
+            </button>
+            <button
+              type="button"
+              onClick={() => onHideToTray?.()}
+              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-950/60 text-slate-200 hover:border-cyan-400/35 cursor-pointer"
+            >
+              Hide to system tray
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="jb-panel rounded-xl p-6 space-y-5">

@@ -136,3 +136,33 @@ body,
   border-bottom: 1px solid;
   border-right: 1px solid;
 }
+
+/* Web preview UI scaling (Electron uses webContents.setZoomFactor instead) */
+html[data-ui-scale="80"] #root { zoom: 0.8; }
+html[data-ui-scale="85"] #root { zoom: 0.85; }
+html[data-ui-scale="90"] #root { zoom: 0.9; }
+html[data-ui-scale="95"] #root { zoom: 0.95; }
+html[data-ui-scale="100"] #root { zoom: 1; }
+html[data-ui-scale="105"] #root { zoom: 1.05; }
+html[data-ui-scale="110"] #root { zoom: 1.1; }
+html[data-ui-scale="115"] #root { zoom: 1.15; }
+html[data-ui-scale="120"] #root { zoom: 1.2; }
+html[data-ui-scale="125"] #root { zoom: 1.25; }
+
+/* Subtle corner indicator for frameless Windows edge-drag resizing */
+.jb-resize-grip {
+  width: 14px;
+  height: 14px;
+  background-image: linear-gradient(
+    135deg,
+    transparent 45%,
+    rgba(34, 211, 238, 0.35) 45%,
+    rgba(34, 211, 238, 0.35) 55%,
+    transparent 55%,
+    transparent 72%,
+    rgba(34, 211, 238, 0.5) 72%,
+    rgba(34, 211, 238, 0.5) 82%,
+    transparent 82%
+  );
+}
+

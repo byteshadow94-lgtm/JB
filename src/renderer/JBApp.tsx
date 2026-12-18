@@ -306,6 +306,14 @@ export default function JBApp() {
         if (cancelled) return;
         if (loadedSettings) {
           setSettings(loadedSettings);
+          if (typeof loadedSettings.windowOpacity === 'number') {
+            void window.jbElectron?.setWindowOpacity?.(loadedSettings.windowOpacity);
+          }
+          if (typeof loadedSettings.uiScale === 'number') {
+            if (window.jbElectron?.setWindowZoom) {
+              void window.jbElectron.setWindowZoom(loadedSettings.uiScale);
+            }
+          }
           if (loadedSettings.setupCompleted) {
             setShowBoot(true);
           }
@@ -329,6 +337,17 @@ export default function JBApp() {
       cancelled = true;
     };
   }, []);
+
+  // Sync UI scale (web uses data-ui-scale CSS zoom; Electron uses native zoomFactor)
+  useEffect(() => {
+    const pct = Math.max(80, Math.min(125, Math.round((settings.uiScale ?? 1) * 100 / 5) * 5));
+    if (inElectron && window.jbElectron?.setWindowZoom) {
+      delete document.documentElement.dataset.uiScale;
+      void window.jbElectron.setWindowZoom(pct / 100);
+    } else {
+      document.documentElement.dataset.uiScale = String(pct);
+    }
+  }, [inElectron, settings.uiScale]);
 
   // Load TTS system voices
   useEffect(() => {
@@ -924,8 +943,18 @@ export default function JBApp() {
       void saveSettings(next);
       if (patch.alwaysOnTop !== undefined) void window.jbElectron?.setAlwaysOnTop(patch.alwaysOnTop);
       if (patch.startOnBoot !== undefined) void window.jbElectron?.setStartOnBoot(patch.startOnBoot);
+      if (patch.windowOpacity !== undefined) void window.jbElectron?.setWindowOpacity?.(patch.windowOpacity);
+      if (patch.uiScale !== undefined && window.jbElectron?.setWindowZoom) {
+        void window.jbElectron.setWindowZoom(patch.uiScale);
+      }
       return next;
     });
+  };
+
+  const applyWindowPreset = (preset: 'compact' | 'standard' | 'large' | 'maximized') => {
+    setMiniMode(false);
+    updateSettings({ windowPreset: preset });
+    void window.jbElectron?.setWindowSize?.({ preset });
   };
 
   const toggleMiniMode = () => {
@@ -965,30 +994,40 @@ export default function JBApp() {
   // Mini Floating Orb Mode
   if (miniMode) {
     return (
-      <div className="min-h-screen jb-grid-bg flex flex-col items-center justify-center p-4 select-none">
-        <div className="relative flex flex-col items-center">
+      <div className="jb-drag min-h-screen jb-grid-bg flex flex-col items-center justify-center p-4 select-none">
+        <div className="jb-no-drag relative flex flex-col items-center">
           <ArcReactorOrb
             state={orbState}
             audioLevel={audioLevel}
-            size={156}
+            size={140}
             onClick={() => void toggleListening()}
             title="Click to talk to JB"
           />
-          <p className="mt-2 text-xs text-cyan-200 tracking-wider">{ORB_STATE_LABELS[orbState]}</p>
-          <div className="mt-3 flex items-center gap-2">
+          <p className="mt-1.5 text-xs text-cyan-200 tracking-wider">{ORB_STATE_LABELS[orbState]}</p>
+          <div className="mt-2.5 flex items-center gap-1.5">
             <button
               type="button"
               onClick={toggleMiniMode}
-              className="px-3 py-1.5 text-xs rounded-lg jb-panel text-slate-200 hover:border-cyan-400/50 flex items-center gap-1.5 cursor-pointer"
+              className="px-2.5 py-1 text-xs rounded-lg jb-panel text-slate-200 hover:border-cyan-400/50 flex items-center gap-1 cursor-pointer"
             >
-              <Maximize2 className="w-3.5 h-3.5" />
-              Expand HUD
+              <Maximize2 className="w-3 h-3" />
+              Expand
             </button>
+            {inElectron && (
+              <button
+                type="button"
+                onClick={() => window.jbElectron?.minimizeWindow()}
+                aria-label="Minimize to taskbar"
+                className="p-1.5 rounded-lg jb-panel text-slate-300 hover:text-cyan-200 cursor-pointer"
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+            )}
             {isRunning && (
               <button
                 type="button"
                 onClick={emergencyStop}
-                className="px-3 py-1.5 text-xs rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 cursor-pointer"
+                className="px-2.5 py-1 text-xs rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 cursor-pointer"
               >
                 Stop
               </button>
@@ -1056,6 +1095,45 @@ export default function JBApp() {
       group: 'Action',
       run: () => toggleMiniMode(),
     },
+    ...(inElectron
+      ? [
+          {
+            id: 'cmd_win_compact',
+            label: 'Window: Compact Size',
+            hint: 'Resize JB window to compact layout',
+            group: 'Action' as const,
+            run: () => applyWindowPreset('compact'),
+          },
+          {
+            id: 'cmd_win_standard',
+            label: 'Window: Standard Size',
+            hint: 'Resize JB window to standard layout',
+            group: 'Action' as const,
+            run: () => applyWindowPreset('standard'),
+          },
+          {
+            id: 'cmd_win_large',
+            label: 'Window: Large Size',
+            hint: 'Expand JB window to nearly fill the screen',
+            group: 'Action' as const,
+            run: () => applyWindowPreset('large'),
+          },
+          {
+            id: 'cmd_win_min',
+            label: 'Window: Minimize to Taskbar',
+            hint: 'Minimize JB to the Windows taskbar',
+            group: 'Action' as const,
+            run: () => window.jbElectron?.minimizeWindow(),
+          },
+          {
+            id: 'cmd_win_tray',
+            label: 'Window: Hide to Tray',
+            hint: 'Keep JB running in the background tray',
+            group: 'Action' as const,
+            run: () => window.jbElectron?.closeWindow(),
+          },
+        ]
+      : []),
     {
       id: 'cmd_stop',
       label: 'Emergency Stop Agent',
@@ -1123,7 +1201,7 @@ export default function JBApp() {
       )}
 
       {/* Top Bar Contract: [Brand] — [Nav links] — [Primary action] */}
-      <header className="jb-drag sticky top-0 z-30 h-14 px-5 md:px-7 flex items-center justify-between gap-6 border-b border-cyan-400/15 bg-[#05080f]/82 backdrop-blur-md">
+      <header className="jb-drag sticky top-0 z-30 h-14 px-4 md:px-7 flex items-center justify-between gap-3 md:gap-6 border-b border-cyan-400/15 bg-[#05080f]/82 backdrop-blur-md">
         <button
           type="button"
           onClick={() => setActiveTab('console')}
@@ -1133,7 +1211,7 @@ export default function JBApp() {
           JB
         </button>
 
-        <nav className="jb-no-drag hidden md:flex items-center gap-4 text-[13px] font-medium">
+        <nav className="jb-no-drag hidden md:flex items-center gap-3 lg:gap-4 text-[13px] font-medium overflow-x-auto jb-scroll">
           {navItems.map((item) => (
             <button
               key={item.id}
@@ -1150,12 +1228,12 @@ export default function JBApp() {
           ))}
         </nav>
 
-        <div className="jb-no-drag flex items-center gap-2 shrink-0">
+        <div className="jb-no-drag flex items-center gap-1.5 sm:gap-2 shrink-0">
           {isRunning ? (
             <button
               type="button"
               onClick={emergencyStop}
-              className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 hover:bg-rose-500/30 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 hover:bg-rose-500/30 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <OctagonX className="w-3.5 h-3.5" />
               Stop Agent
@@ -1164,18 +1242,20 @@ export default function JBApp() {
             <button
               type="button"
               onClick={toggleMiniMode}
-              className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-cyan-400/35 text-cyan-100 hover:bg-cyan-500/15 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              title="Shrink JB into a floating mini orb"
+              className="px-2.5 sm:px-3.5 py-1.5 text-xs font-medium rounded-lg border border-cyan-400/35 text-cyan-100 hover:bg-cyan-500/15 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Minimize2 className="w-3.5 h-3.5" />
-              Mini Mode
+              <span className="hidden sm:inline">Mini Mode</span>
             </button>
           )}
 
           {inElectron && (
-            <div className="hidden sm:flex items-center gap-1 ml-1 pl-2 border-l border-slate-800">
+            <div className="flex items-center gap-0.5 sm:gap-1 ml-1 pl-2 border-l border-slate-800">
               <button
                 type="button"
                 onClick={() => window.jbElectron?.minimizeWindow()}
+                title="Minimize to taskbar"
                 aria-label="Minimize window"
                 className="p-1.5 text-slate-400 hover:text-slate-100 cursor-pointer"
               >
@@ -1184,6 +1264,7 @@ export default function JBApp() {
               <button
                 type="button"
                 onClick={() => window.jbElectron?.toggleMaximizeWindow()}
+                title="Maximize or restore window"
                 aria-label="Maximize window"
                 className="p-1.5 text-slate-400 hover:text-slate-100 cursor-pointer"
               >
@@ -1192,6 +1273,7 @@ export default function JBApp() {
               <button
                 type="button"
                 onClick={() => window.jbElectron?.closeWindow()}
+                title="Hide to system tray"
                 aria-label="Hide window to tray"
                 className="p-1.5 text-slate-400 hover:text-rose-400 cursor-pointer"
               >
@@ -1781,11 +1863,22 @@ export default function JBApp() {
           <SettingsPanel
             settings={settings}
             voices={voices}
+            inElectron={inElectron}
             onUpdateSettings={updateSettings}
             onSaveProvider={handleSaveSetup}
+            onWindowPreset={applyWindowPreset}
+            onToggleMini={toggleMiniMode}
+            onMinimizeWindow={() => window.jbElectron?.minimizeWindow()}
+            onHideToTray={() => window.jbElectron?.closeWindow()}
           />
         )}
       </main>
+      {inElectron && (
+        <div
+          className="jb-resize-grip fixed bottom-1 right-1 pointer-events-none z-40"
+          aria-hidden="true"
+        />
+      )}
     </div>
   );
 }
